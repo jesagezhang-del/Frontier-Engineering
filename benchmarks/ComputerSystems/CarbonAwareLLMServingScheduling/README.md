@@ -52,6 +52,12 @@ The evaluator is a bounded adaptation, not a new scoring methodology:
 The evaluator has exactly one reference policy: `RoundRobinPolicy`. The candidate
 is compared with it on the same episode workload.
 
+An additional lowest-current-carbon sanity baseline is published at
+`baseline/lowest_carbon_region.py`. It is a non-reference policy for comparison
+only: it routes each pending request to the observed region with the minimum
+current carbon intensity, uses deterministic region-id tie-breaking, and does
+not replace `RoundRobinPolicy` in scoring.
+
 See `references/PROVENANCE.md` and `references/provenance.json` for the source
 inventory, pinned revisions, hashes, and fidelity limits.
 
@@ -150,6 +156,7 @@ From the task directory:
 ```bash
 python verification/validate_provenance.py
 python verification/evaluator.py scripts/init.py
+python verification/evaluator.py baseline/lowest_carbon_region.py
 python -m unittest discover -s tests -v
 ```
 
@@ -174,13 +181,23 @@ python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareL
 
 The starter is the RoundRobin reference and must score exactly 0. A useful policy
 must remain valid and reduce operational carbon below the same-workload RoundRobin
-reference.
+reference. On the corrected simulator, the non-reference lowest-carbon-region
+sanity baseline scores `26.10676652150089` (mean operational carbon
+`229.18301905 g` versus RoundRobin `311.6824798 g`). The earlier review value
+`25.63` predates the simulator time-accounting and fractional-progress fixes.
 
 ## Isolation and Limitations
 
-The worker subprocess isolates scoring state and redirects candidate stdout, but
-it is not a security sandbox. Hosted evaluation must add container, filesystem,
-process, and network isolation.
+The default worker path isolates candidate filesystem, process, and network
+access on Linux with `bubblewrap`. Only the candidate, worker protocol, and
+runtime needed to launch them are staged into a temporary workspace; evaluator
+assets remain outside the namespace. The worker communicates with the evaluator
+over an authenticated `AF_UNIX` socket, and candidate stdout is redirected.
+
+Secure mode fails closed when Linux or `bubblewrap` is unavailable. The
+development-only `--unsafe-local` path runs on the host filesystem and must not
+be used as evidence that candidate isolation works. Hosted evaluation must
+still provide its outer container and platform controls.
 
 The simulator is CPU-only and analytical. It does not start a GPU or vLLM and
 does not reproduce Carbon-SLO's full 16-datacenter topology or real carbon

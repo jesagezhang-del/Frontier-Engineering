@@ -33,7 +33,8 @@ requests complete and the evaluator can report TTFT/TPOT quality.
 - regional GPU, batch, and KV-cache capacity is enforced by the simulator.
 
 TTFT/TPOT misses are request-level diagnostics based on the Carbon-SLO
-evaluation. They do not automatically invalidate a scenario.
+evaluation. They do not automatically invalidate a scenario and are not added
+to the scalar score.
 
 ## Submission Contract
 
@@ -78,6 +79,20 @@ The evaluator loads 20 fixed scenarios (12 dev, 8 holdout), runs the candidate
 in a worker subprocess, validates actions, and simulates each episode. The only
 reference is the Carbon-SLO-style sorted-region `RoundRobinPolicy`.
 
+`baseline/lowest_carbon_region.py` is an additional non-reference sanity
+baseline. It routes each pending request to the observed region with the
+minimum current carbon intensity, resolves ties by region id, and releases
+immediately; it does not participate in scoring.
+
+By default on Linux, candidate execution is isolated with `bubblewrap`: only
+the worker and candidate runtime files are staged into a temporary workspace,
+and the worker communicates over an authenticated `AF_UNIX` socket. Protected
+evaluation assets are outside that namespace, so the candidate cannot read
+`verification/scenario_config.json`, `references/workload_fixtures.json`, or
+`verification/trusted_reference_results.json`. Secure mode fails closed when
+Linux or `bubblewrap` is unavailable. `--unsafe-local` is a development-only
+escape hatch and must not be used as evidence that candidate isolation works.
+
 Let `C_RR` and `C_CAND` be operational carbon in grams on the same episode:
 
 ```text
@@ -87,6 +102,8 @@ score = 100 * (C_RR - C_CAND) / C_RR
 RoundRobin scores 0; a 10% saving scores 10. The combined score is the mean
 scenario score only when all 20 scenarios are valid; otherwise it is `-1e18`.
 The evaluator uses one reference policy and applies no hidden score transform.
+TTFT/TPOT are diagnostics only: they do not invalidate scenarios or enter the
+scalar score.
 
 ## Operational Carbon Scope
 
@@ -121,6 +138,7 @@ From the task directory:
 ```bash
 python verification/validate_provenance.py
 python verification/evaluator.py scripts/init.py
+python verification/evaluator.py baseline/lowest_carbon_region.py
 python -m unittest discover -s tests -v
 ```
 
@@ -131,4 +149,6 @@ python -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingS
 python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareLLMServingScheduling algorithm.iterations=0
 ```
 
-The starter is the RoundRobin reference and must score 0.
+The starter is the RoundRobin reference and must score 0. On the corrected
+simulator, the non-reference lowest-carbon-region baseline scores
+`26.10676652150089`, versus the pre-fix review value `25.63`.

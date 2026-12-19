@@ -1,87 +1,190 @@
 CarbonAwareLLMServingScheduling baseline verification
 ===================================================
 
-Date: 2026-12-07 (Asia/Shanghai)
+Date: 2026-12-16 (Asia/Shanghai)
 Environment: Windows PowerShell, Python 3.14.7
 Candidate: scripts/init.py (RoundRobin starter)
 Reference policy: RoundRobinPolicy
-Reference cache: trusted_reference_results.json
+Reference cache: trusted_reference_results.json (20 scenarios)
+Reference cache input fingerprint:
+ad43a64b5ba0f1d269549a8da1d5f37d4e270fe6aadb5acf23b42e193488d506
+Isolation mode for this historical baseline run: --unsafe-local
+(development-only, not acceptance evidence)
 
-Command:
-python verification/evaluator.py scripts/init.py
+Recomputed baseline command:
+python verification/evaluator.py scripts/init.py --unsafe-local
 
-Result recorded by the final verification run:
+Result:
+exit_code: 0
+wall_runtime_s: 89.261925
 {
   "combined_score": 0.0,
   "valid": 1.0,
   "mean_carbon_savings_vs_round_robin_pct": 0.0,
-  "mean_ttft_slo_violation_fraction": 0.0,
+  "mean_ttft_slo_violation_fraction": 0.019731500053740036,
   "mean_tpot_slo_violation_fraction": 0.0,
-  "mean_either_slo_violation_fraction": 0.0,
+  "mean_either_slo_violation_fraction": 0.019731500053740036,
   "mean_completion_rate": 1.0,
-  "mean_ttft_p50_ms": 174.4362000994915,
-  "mean_ttft_p90_ms": 315.56447844835503,
-  "mean_ttft_p99_ms": 387.85326837330456,
-  "mean_tpot_p99_ms": 15.393484957719863,
+  "mean_ttft_p50_ms": 198.70808900134733,
+  "mean_ttft_p90_ms": 778.5844259173588,
+  "mean_ttft_p99_ms": 3943.7771045565933,
+  "mean_tpot_p99_ms": 14.975052687920751,
   "scenarios_total": 20.0,
   "scenarios_valid": 20.0,
-  "candidate_operational_carbon_g_mean": 309.74437555,
-  "round_robin_operational_carbon_g_mean": 309.74437555,
+  "candidate_operational_carbon_g_mean": 311.6824798,
+  "round_robin_operational_carbon_g_mean": 311.6824798,
   "mean_carbon_reduction_fraction": 0.0,
   "carbon_savings_vs_round_robin_pct": 0.0,
-  "ttft_slo_violation_fraction": 0.0,
+  "ttft_slo_violation_fraction": 0.019731500053740036,
   "tpot_slo_violation_fraction": 0.0,
-  "either_slo_violation_fraction": 0.0,
+  "either_slo_violation_fraction": 0.019731500053740036,
   "completion_rate": 1.0,
-  "ttft_p50_ms": 174.4362000994915,
-  "ttft_p90_ms": 315.56447844835503,
-  "ttft_p99_ms": 387.85326837330456,
-  "candidate_runtime_s": 44.87121399999887,
+  "ttft_p50_ms": 198.70808900134733,
+  "ttft_p90_ms": 778.5844259173588,
+  "ttft_p99_ms": 3943.7771045565933,
+  "candidate_runtime_s": 80.21548160004022,
   "reference_runtime_s": 0.0,
-  "runtime_s": 51.44244920000074,
+  "runtime_s": 88.5971544999993,
   "worker_failures": 0.0,
   "reference_cache_hit": 1.0
 }
 
 Unit tests:
 python -m unittest discover -s tests -v
-Ran 48 tests in 6.252s
+Ran 59 tests in 10.487s
 OK
+
+The isolation regression test now fails closed on platforms without Linux +
+bubblewrap and runs the full protected-asset/escape-path probe when that
+backend is available. The --unsafe-local baseline remains a local development
+path and must not be cited as evidence that candidate isolation works.
+
+Simulator time-axis audit:
+- The simulator runs `_audit_tick` after every GPU progress step and fails
+  closed if busy intervals leave the tick, overlap, or exceed the tick
+  duration.
+- Recomputed `dev_base` check:
+  `evaluate(scripts/init.py, scenario_ids=["dev_base"], unsafe_local=True)`.
+  Result: valid=1.0, candidate and RoundRobin carbon=316.571458 g, score=0.0,
+  no tick-audit exception. This is the repaired result; the review's 283
+  overfull ticks / 0.633 s maximum belonged to the old time accounting.
+
+Reference-cache invalidation:
+- The trusted cache fingerprint is checked before any cached RoundRobin
+  reference is accepted. A regression test writes a cache with the previous
+  fingerprint and verifies `_load_cached_references` returns
+  `cache_stale`.
 
 Scoring contract:
 score = 100 * (C_RR - C_CAND) / C_RR
 
 The starter is the RoundRobin reference, so its score is exactly 0. The
-combined score is the mean of the 20 scenario scores only when all scenarios are
-valid; otherwise it is -1e18. This scalar 0-100 score is a benchmark-normalized
-adaptation of Carbon-SLO's same-load operational-carbon savings versus
-RoundRobin. The cited paper reports the savings comparison but does not define
-this exact scalar benchmark score verbatim.
+combined score is the mean of the 20 scenario scores only when all scenarios
+are valid; otherwise it is -1e18. This scalar 0-100 score is a
+benchmark-normalized adaptation of Carbon-SLO's same-load operational-carbon
+savings versus RoundRobin. The cited paper reports the savings comparison but
+does not define this exact scalar benchmark score verbatim.
 
 Operational carbon boundary:
-operational_carbon_g includes active prefill/decode energy, GPU idle energy, and
-PUE. It excludes independent host energy, manufacturing, embodied hardware, and
-end-of-life emissions. It is not a full lifecycle carbon footprint and is not a
-complete reproduction of the paper's broader operational-carbon accounting.
+operational_carbon_g includes active prefill/decode energy, GPU idle energy,
+and PUE. It excludes independent host energy, manufacturing, embodied hardware,
+and end-of-life emissions. It is not a full lifecycle carbon footprint and is
+not a complete reproduction of the paper's broader operational-carbon
+accounting.
 
 Reference diagnostics:
-- RoundRobin mean operational carbon: 309.74437555 g
-- Candidate mean operational carbon: 309.74437555 g
+- RoundRobin mean operational carbon: 311.6824798 g
+- Candidate mean operational carbon: 311.6824798 g
+- TTFT/TPOT violation fractions are diagnostics only and do not enter the
+  scalar score or invalidate scenarios.
+
+Additional lowest-current-carbon sanity baseline:
+- Policy: `baseline/lowest_carbon_region.py` (non-reference comparison only;
+  RoundRobin remains the sole evaluator scoring reference).
+- Behavior: route each request to the observed region with the minimum current
+  `carbon_intensity_g_per_kwh`; ties use lexicographic `region_id`; release at
+  `arrived_at_s`.
+- Date/environment: 2026-12-19, WSL2 Ubuntu with Linux bubblewrap. The direct
+  evaluator command used `/usr/bin/python3` 3.14.4; the unified driver run below
+  uses the repository driver environment's Python 3.12.16.
+- Command:
+  `python3 verification/evaluator.py baseline/lowest_carbon_region.py`
+- Result: `combined_score=26.10676652150089`, `valid=1.0`, 20/20 scenarios
+  valid, `worker_failures=0.0`.
+- Carbon: candidate mean `229.18301905 g`; RoundRobin mean `311.6824798 g`.
+- Diagnostics (not in scalar score): TTFT violation fraction
+  `0.04066253480014015`; TPOT violation fraction `0.0`.
+- Runtime: rerun candidate `31.902167671003554 s`; total `35.67659049299982 s`.
+- The earlier review value `25.63` predates the simulator time-accounting and
+  fractional-progress fixes.
 
 Unified framework verification:
 Command:
 python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareLLMServingScheduling algorithm.iterations=0
 
-Result:
-- combined_score: 0.0
-- valid: 1.0
-- scenarios_total: 20
-- scenarios_valid: 20
-- candidate_operational_carbon_g_mean: 309.7444
-- round_robin_operational_carbon_g_mean: 309.7444
-- carbon_savings_vs_round_robin_pct: 0.0
-- TTFT/TPOT violation fractions: 0.0
-- completion_rate: 1.0
-- worker_failures: 0
-- reference_cache_hit: 1.0
-- runtime_s: about 80 s
+WSL2/Linux result (Ubuntu, Linux 6.18.58.1-microsoft-standard-WSL2, bubblewrap available, repository driver environment Python 3.12.16):
+
+Command:
+export PYTHONNOUSERSITE=1 PYTHONUTF8=1
+./.venvs/frontier-eval-driver/bin/python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareLLMServingScheduling algorithm.iterations=0
+
+Run directory:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261219_154905
+
+- The documented unified command completed successfully in WSL2/Linux.
+- benchmark_returncode: 0; exit code: 0.
+- combined_score: 0.0; valid: 1.0; scenarios_total: 20; scenarios_valid: 20.
+- worker_failures: 0.0; candidate mean carbon: 311.6824798 g; RoundRobin mean carbon: 311.6824798 g.
+- runtime_s: 50.8800311088562; candidate_runtime_s: 39.40970453800037.
+- worker_isolation: bubblewrap-af-unix. This is secure-path evidence and is not an --unsafe-local run.
+- The unified runner copies the benchmark into a temporary directory. policy_runner.py now resolves benchmarks/_shared/candidate_sandbox.py through FRONTIER_ENGINEERING_ROOT and FRONTIER_EVAL_UNIFIED_SOURCE_BENCHMARK_DIR when the repository-relative path is unavailable. A regression test covers that staged-copy layout.
+- Linux isolation regression: the protected-asset/absolute-path/parent-escape/symlink/subprocess/network probe test passed under WSL2 with bubblewrap.
+
+Unified framework rerun after the final provenance and documentation cleanup:
+
+Run directory:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261219_180752
+
+- The same documented unified command completed successfully in WSL2/Linux.
+- benchmark_returncode: 0; combined_score: 0.0; valid: 1.0.
+- scenarios_total: 20; scenarios_valid: 20; worker_failures: 0.0.
+- candidate mean carbon: 311.6824798 g; RoundRobin mean carbon: 311.6824798 g.
+- runtime_s: 52.98792791366577; candidate_runtime_s: 38.60492508899915.
+- worker_isolation: bubblewrap-af-unix. This is secure-path evidence and is not an --unsafe-local run.
+- Metrics path:
+  runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261219_180752/openevolve/history/iter_000000__fc26ecc2-3cd8-48b9-8f57-b8071fd08bc4/metrics.json
+
+Latest unified framework rerun:
+
+Run directory:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261219_183607
+
+- The documented unified command completed successfully in WSL2/Linux after the final code and documentation changes.
+- benchmark_returncode: 0; exit code: 0.
+- combined_score: 0.0; valid: 1.0.
+- scenarios_total: 20; scenarios_valid: 20; worker_failures: 0.0.
+- candidate mean carbon: 311.6824798 g; RoundRobin mean carbon: 311.6824798 g.
+- runtime_s: 50.914947271347046; candidate_runtime_s: 38.478704136996384.
+- worker_isolation: bubblewrap-af-unix. This is secure-path evidence and is not an --unsafe-local run.
+- Metrics path:
+  runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261219_183607/openevolve/history/iter_000000__681570a2-7f18-48fc-8f58-bafcb8c643d4/metrics.json
+
+Final staged verification:
+- WSL2/Linux unit tests:
+  `python3 -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling/tests -v`
+  Result: Ran 61 tests in 19.289s; OK (skipped=1). The one skip is the
+  fail-closed branch that is intentionally skipped when the secure backend is
+  available; the same run executed the full bubblewrap isolation probe.
+- Provenance validation: passed.
+- Bubblewrap backend: `bubblewrap 0.11.1` (`/usr/bin/bwrap`).
+- `git diff --cached --check -- benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling`
+  reported no whitespace errors.
+
+Verification note:
+- WSL2/Linux unified run and unit tests are the acceptance evidence for the three blocking review issues. The earlier Windows unified attempt is retained below as a historical harness limitation, not as evidence of secure evaluation success.
+
+Historical Windows unified attempt:
+- The command reached the benchmark evaluation entrypoint, but Windows could not launch the bash wrapper and no bubblewrap was available.
+- Recorded runtime error: runtime executable not found: [WinError 2].
+- Initial candidate metrics: combined_score=-1e18, valid=0.0, runtime_s=1.3582.
+- This Windows result is not evidence of a successful secure unified run.

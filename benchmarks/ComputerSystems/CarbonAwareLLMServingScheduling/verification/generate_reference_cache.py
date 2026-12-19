@@ -38,7 +38,8 @@ def main() -> None:
             for scenario_id, result in results.items()
         },
     }
-    CACHE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    CACHE_PATH.write_bytes(serialized.encode("utf-8"))
     print(f"wrote {CACHE_PATH} ({len(ids)} scenarios)")
 
 

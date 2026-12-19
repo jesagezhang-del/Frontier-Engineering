@@ -35,6 +35,196 @@ class ReleaseAtPolicy:
 
 
 class SimulatorTests(unittest.TestCase):
+    @staticmethod
+    def _run_tick(
+        sim: LLMServingSimulator,
+        requests: list[Any],
+        now_s: float,
+        *,
+        region: str = "clean_region",
+    ) -> tuple[list[tuple[float, float]], float]:
+        pending = list(requests)
+        actions = FirstRegionPolicy().decide_actions(sim._observation(now_s, pending))
+        sim._apply_actions(
+            sim._validate_actions(actions, pending, now_s),
+            pending,
+        )
+        sim._begin_tick()
+        sim._move_released(now_s)
+        sim._admit(region, now_s)
+        sim._progress(region, now_s)
+        sim._audit_tick(now_s, sim.tick_s)
+        gpu = sim.regions[region].gpus[0]
+        return sorted(gpu.busy_intervals_this_tick), gpu.busy_s_this_tick
+
+    def test_prefill_and_decode_intervals_do_not_overlap_in_a_tick(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {src: {dst: 2.0 for dst in config["region_order"]} for src in config["region_order"]}
+        config["episode"]["decision_tick_s"] = 0.3
+        config["episode"]["decision_interval_s"] = 0.3
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 3], [0.3, 16, 2]]),
+        )
+        sim._ttft_ms = lambda total, batch, sum_sq: 50.0
+        sim._tpot_ms = lambda batch, total_kv: 50.0
+
+        intervals, busy_s = self._run_tick(sim, [sim.requests[0]], 0.0)
+        self.assertEqual(len(intervals), 2)
+        self.assertAlmostEqual(intervals[0][0], 0.0)
+        self.assertAlmostEqual(intervals[0][1], 0.05)
+        self.assertAlmostEqual(intervals[1][0], 0.052)
+        self.assertAlmostEqual(intervals[1][1], 0.152)
+        self.assertAlmostEqual(busy_s, 0.15)
+
+        intervals, busy_s = self._run_tick(sim, [sim.requests[1]], 0.3)
+        self.assertEqual(len(intervals), 2)
+        self.assertAlmostEqual(intervals[0][0], 0.3)
+        self.assertAlmostEqual(intervals[0][1], 0.35)
+        self.assertAlmostEqual(intervals[1][0], 0.352)
+        self.assertAlmostEqual(intervals[1][1], 0.402)
+        self.assertAlmostEqual(busy_s, 0.1)
+
+    def test_decode_start_is_not_delayed_by_rtt_until_tick_end(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {src: {dst: 2.0 for dst in config["region_order"]} for src in config["region_order"]}
+        config["episode"]["decision_tick_s"] = 0.5
+        config["episode"]["decision_interval_s"] = 0.5
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 2]]),
+        )
+        sim._ttft_ms = lambda total, batch, sum_sq: 50.0
+        sim._tpot_ms = lambda batch, total_kv: 50.0
+        self._run_tick(sim, [sim.requests[0]], 0.0)
+        request = sim.requests[0]
+        self.assertEqual(request.phase, "done")
+        self.assertAlmostEqual(request.completed_at_s, 0.102, places=9)
+
+    def test_busy_and_idle_partition_every_tick(self) -> None:
+        config = synthetic_config()
+        config["episode"]["decision_tick_s"] = 0.1
+        config["episode"]["decision_interval_s"] = 0.1
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 32], [0.15, 32, 16]]),
+        )
+        sim._ttft_ms = lambda total, batch, sum_sq: 50.0
+        sim._tpot_ms = lambda batch, total_kv: 50.0
+        observed: list[tuple[float, list[tuple[float, float]], float]] = []
+        original_audit = sim._audit_tick
+
+        def audit(now_s: float, dt_s: float) -> None:
+            original_audit(now_s, dt_s)
+            for state in sim.regions.values():
+                for gpu in state.gpus:
+                    observed.append(
+                        (
+                            now_s,
+                            sorted(gpu.busy_intervals_this_tick),
+                            gpu.busy_s_this_tick,
+                        )
+                    )
+
+        sim._audit_tick = audit  # type: ignore[method-assign]
+        result = sim.run(FirstRegionPolicy())
+        self.assertTrue(result.valid, result.failure_reason)
+        self.assertTrue(observed)
+        for now_s, intervals, busy_s in observed:
+            previous_end = now_s
+            for start_s, end_s in intervals:
+                self.assertGreaterEqual(start_s, now_s - 1e-9)
+                self.assertLessEqual(end_s, now_s + sim.tick_s + 1e-9)
+                self.assertLessEqual(previous_end, start_s + 1e-9)
+                previous_end = end_s
+            self.assertAlmostEqual(
+                busy_s,
+                sum(end - start for start, end in intervals),
+                places=9,
+            )
+            self.assertLessEqual(busy_s, sim.tick_s + 1e-9)
+            self.assertAlmostEqual(
+                busy_s + max(0.0, sim.tick_s - busy_s),
+                sim.tick_s,
+                places=9,
+            )
+
+    def test_equivalent_decode_time_is_independent_of_tick_partition(self) -> None:
+        fixture = synthetic_fixture([[0.0, 16, 40]])
+        observed: list[tuple[Any, float]] = []
+        for tick_s in (0.06, 0.1, 0.3):
+            config = synthetic_config()
+            config["rtt_ms"] = {src: {dst: 2.0 for dst in config["region_order"]} for src in config["region_order"]}
+            config["episode"]["decision_tick_s"] = tick_s
+            config["episode"]["decision_interval_s"] = tick_s
+            sim = LLMServingSimulator(config, synthetic_scenario(), fixture)
+            sim._ttft_ms = lambda total, batch, sum_sq: 50.0
+            sim._tpot_ms = lambda batch, total_kv: 50.0
+            result = sim.run(FirstRegionPolicy())
+            self.assertTrue(result.valid, result.failure_reason)
+            request = sim.completed[0]
+            self.assertEqual(request.generated_tokens, request.output_tokens)
+            self.assertAlmostEqual(request.decode_progress, 0.0, places=9)
+            observed.append((result, sim.completed[0].completed_at_s))
+
+        first = observed[0][0]
+        for result, completed_at_s in observed[1:]:
+            self.assertEqual(result.requests_completed, first.requests_completed)
+            self.assertAlmostEqual(
+                result.active_energy_kwh,
+                first.active_energy_kwh,
+                delta=2e-9,
+            )
+            self.assertAlmostEqual(completed_at_s, observed[0][1], places=9)
+            self.assertAlmostEqual(result.ttft_p99_ms, first.ttft_p99_ms, places=6)
+
+    def test_fractional_decode_progress_carries_across_ticks(self) -> None:
+        config = synthetic_config()
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 8]]),
+        )
+        sim._ttft_ms = lambda total, batch, sum_sq: 50.0
+        sim._tpot_ms = lambda batch, total_kv: 50.0
+        request = sim.requests[0]
+        request.phase = "decode"
+        request.generated_tokens = 1
+        request.first_token_at_s = 0.0
+        request.decode_progress = 0.0
+        gpu = sim.regions["clean_region"].gpus[0]
+        gpu.running[request.request_id] = request
+        sim._begin_tick()
+        for start_s in (0.0, 0.03, 0.06, 0.09):
+            sim._record_decode_interval(
+                "clean_region",
+                gpu,
+                [request],
+                start_s,
+                start_s + 0.03,
+            )
+        self.assertEqual(request.generated_tokens, 3)
+        self.assertAlmostEqual(request.decode_progress, 0.4, places=9)
+        sim._record_decode_interval("clean_region", gpu, [request], 0.12, 0.15)
+        self.assertEqual(request.generated_tokens, 4)
+        self.assertEqual(request.phase, "decode")
+        self.assertAlmostEqual(request.decode_progress, 0.0, places=9)
+
+    def test_tick_audit_rejects_overlapping_busy_intervals(self) -> None:
+        config = synthetic_config()
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 2]]),
+        )
+        gpu = sim.regions["clean_region"].gpus[0]
+        gpu.busy_intervals_this_tick = [(0.0, 0.3), (0.2, 0.4)]
+        with self.assertRaisesRegex(RuntimeError, "overlapping busy intervals"):
+            sim._audit_tick(0.0, 0.5)
+
     def test_fixed_seed_replay_is_deterministic(self) -> None:
         config = synthetic_config()
         scenario = synthetic_scenario()
@@ -42,6 +232,56 @@ class SimulatorTests(unittest.TestCase):
         first = run_episode(FirstRegionPolicy(), scenario, config=config, fixture=fixture)
         second = run_episode(FirstRegionPolicy(), scenario, config=config, fixture=fixture)
         self.assertEqual(first.as_dict(), second.as_dict())
+
+    def test_prefill_spanning_ticks_records_each_busy_interval(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.1
+        config["episode"]["decision_interval_s"] = 0.1
+        sim = LLMServingSimulator(
+            config,
+            synthetic_scenario(),
+            synthetic_fixture([[0.0, 16, 8]]),
+        )
+        sim._ttft_ms = lambda total, batch, sum_sq: 250.0
+        sim._tpot_ms = lambda batch, total_kv: 50.0
+
+        observed: list[tuple[float, list[tuple[float, float]], float]] = []
+        original_audit = sim._audit_tick
+
+        def audit(now_s: float, dt_s: float) -> None:
+            original_audit(now_s, dt_s)
+            gpu = sim.regions["clean_region"].gpus[0]
+            observed.append(
+                (now_s, sorted(gpu.busy_intervals_this_tick), gpu.busy_s_this_tick)
+            )
+
+        sim._audit_tick = audit  # type: ignore[method-assign]
+        result = sim.run(FirstRegionPolicy())
+
+        self.assertTrue(result.valid, result.failure_reason)
+        prefill_busy = 0.0
+        for now_s, intervals, busy_s in observed:
+            self.assertLessEqual(busy_s, sim.tick_s + 1e-9)
+            previous_end = now_s
+            for start_s, end_s in intervals:
+                self.assertGreaterEqual(start_s, now_s - 1e-9)
+                self.assertLessEqual(end_s, now_s + sim.tick_s + 1e-9)
+                self.assertGreaterEqual(start_s, previous_end - 1e-9)
+                previous_end = end_s
+            if now_s < 0.25 - 1e-9:
+                prefill_busy += min(
+                    sim.tick_s,
+                    max(0.0, min(now_s + sim.tick_s, 0.25) - max(now_s, 0.0)),
+                )
+        self.assertAlmostEqual(prefill_busy, 0.25, places=9)
+        self.assertGreaterEqual(
+            next(busy_s for now_s, _, busy_s in observed if now_s == 0.1),
+            0.099999,
+        )
 
     def test_energy_and_pue_accounting(self) -> None:
         config = synthetic_config(pue=1.5)

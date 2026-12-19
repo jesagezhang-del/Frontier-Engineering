@@ -1,10 +1,11 @@
-"""Isolated candidate worker for incremental scheduling decisions.
+"""Candidate worker for incremental scheduling decisions.
 
 This process only translates framed JSON observations into calls to the
 candidate's ``decide_actions`` function.  The parent evaluator owns scoring,
 scenario parameters, request output lengths and the simulator.  Stdout is
-redirected by the parent; only an authenticated localhost connection carries
-protocol messages.
+redirected by the parent. In the secure path only an authenticated AF_UNIX
+connection inside the staged bubblewrap workspace carries protocol messages;
+the explicit ``unsafe-local`` development path uses authenticated localhost TCP.
 """
 
 from __future__ import annotations
@@ -66,17 +67,23 @@ def _load_module(path: Path) -> Any:
 
 
 def main() -> int:
+    socket_path = os.environ.get("CARBON_WORKER_SOCKET", "").strip()
     host = os.environ.get("CARBON_WORKER_HOST", "").strip()
     port_text = os.environ.get("CARBON_WORKER_PORT", "").strip()
     token = os.environ.get("CARBON_WORKER_TOKEN", "").strip()
     candidate_text = os.environ.get("CARBON_CANDIDATE", "").strip()
-    if not host or not port_text or not token or not candidate_text:
+    if not token or not candidate_text or not (socket_path or (host and port_text)):
         raise RuntimeError(
-            "CARBON_WORKER_HOST, CARBON_WORKER_PORT, CARBON_WORKER_TOKEN "
-            "and CARBON_CANDIDATE are required"
+            "CARBON_WORKER_SOCKET or CARBON_WORKER_HOST/CARBON_WORKER_PORT, "
+            "plus CARBON_WORKER_TOKEN and CARBON_CANDIDATE, are required"
         )
     candidate_path = Path(candidate_text).resolve()
-    sock = socket.create_connection((host, int(port_text)), timeout=10.0)
+    if socket_path:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(socket_path)
+    else:
+        sock = socket.create_connection((host, int(port_text)), timeout=10.0)
     with sock, sock.makefile("rwb", buffering=0) as pipe:
         sock.settimeout(None)
         try:

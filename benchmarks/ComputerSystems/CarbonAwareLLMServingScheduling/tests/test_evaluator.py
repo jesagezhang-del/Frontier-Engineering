@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TEST_ROOT = Path(__file__).resolve().parent
 TASK_ROOT = TEST_ROOT.parent
@@ -159,6 +161,50 @@ class EvaluatorTests(unittest.TestCase):
         actions = RoundRobinPolicy().decide_actions(observation)
         self.assertEqual([a["region"] for a in actions], ["br_south", "us_pjm"])
 
+    def test_lowest_carbon_baseline_selects_minimum_and_tiebreaks(self) -> None:
+        baseline_path = TASK_ROOT / "baseline" / "lowest_carbon_region.py"
+        spec = importlib.util.spec_from_file_location(
+            "carbon_lowest_carbon_region_baseline",
+            baseline_path,
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        baseline = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(baseline)
+        observation = {
+            "regions": [
+                {
+                    "region_id": "us_pjm",
+                    "carbon_intensity_g_per_kwh": 120.0,
+                },
+                {
+                    "region_id": "us_miso",
+                    "carbon_intensity_g_per_kwh": 40.0,
+                },
+                {
+                    "region_id": "br_south",
+                    "carbon_intensity_g_per_kwh": 40.0,
+                },
+            ],
+            "requests": [
+                {
+                    "request_id": "r1",
+                    "arrived_at_s": 1.25,
+                },
+                {
+                    "request_id": "r2",
+                    "arrived_at_s": 2.75,
+                },
+            ],
+        }
+        baseline.reset_policy()
+        actions = baseline.decide_actions(observation)
+        self.assertEqual([a["region"] for a in actions], ["br_south", "br_south"])
+        self.assertEqual(
+            [a["release_at_s"] for a in actions],
+            [1.25, 2.75],
+        )
+
     def test_holdout_rows_hide_reference_details(self) -> None:
         row = {
             "scenario_id": "holdout_a",
@@ -191,7 +237,9 @@ class EvaluatorTests(unittest.TestCase):
 
     def test_evaluation_artifacts_include_machine_readable_provenance(self) -> None:
         metrics, artifacts = evaluator.evaluate(
-            TASK_ROOT / "scripts" / "init.py", scenario_ids=["dev_base"]
+            TASK_ROOT / "scripts" / "init.py",
+            scenario_ids=["dev_base"],
+            unsafe_local=True,
         )
         self.assertEqual(metrics["combined_score"], 0.0)
         contract = artifacts["evaluation_provenance"]
@@ -201,9 +249,49 @@ class EvaluatorTests(unittest.TestCase):
         self.assertFalse(contract["slo_miss_invalidates_scenario"])
         self.assertIn("independent host energy", contract["carbon_accounting"]["excludes"])
         self.assertIn("does not start a GPU", contract["simulator"])
+        self.assertEqual(artifacts["worker_isolation"], "unsafe-local")
         note = artifacts["scoring_note"].lower()
         self.assertIn("benchmark-normalized adaptation", note)
         self.assertNotIn("paper's operational-carbon percentage saving", note)
+
+    def test_default_evaluation_fails_closed_before_loading_assets(self) -> None:
+        sentinel = RuntimeError("protected asset loader was reached")
+        with mock.patch.object(
+            evaluator,
+            "validate_isolation_backend",
+            side_effect=evaluator.IsolationUnavailable("test backend unavailable"),
+        ), mock.patch.object(
+            evaluator,
+            "load_public_config",
+            side_effect=sentinel,
+        ), mock.patch.object(
+            evaluator,
+            "load_scenario_ids",
+            side_effect=sentinel,
+        ), mock.patch.object(
+            evaluator,
+            "_load_cached_references",
+            side_effect=sentinel,
+        ), mock.patch.object(
+            evaluator,
+            "evaluation_provenance",
+            side_effect=sentinel,
+        ):
+            with self.assertRaises(evaluator.IsolationUnavailable):
+                evaluator.evaluate(TASK_ROOT / "scripts" / "init.py")
+
+    def test_stale_reference_cache_is_rejected(self) -> None:
+        stale_cache = {
+            "input_sha256": "cb6fa3720b81ebc9ecdea051bd85ec0ff401dcbbf288c7eda73b91730a98a021",
+            "scenarios": {"dev_base": {"round_robin": {"scenario_id": "dev_base"}}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trusted_reference_results.json"
+            path.write_text(json.dumps(stale_cache), encoding="utf-8")
+            with mock.patch.object(evaluator, "CACHE_PATH", path):
+                references, status = evaluator._load_cached_references(["dev_base"])
+        self.assertEqual(references, {})
+        self.assertEqual(status, "cache_stale")
 
     def test_starter_is_valid_on_real_dev_base(self) -> None:
         starter_path = TASK_ROOT / "scripts" / "init.py"

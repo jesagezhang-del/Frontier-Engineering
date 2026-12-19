@@ -18,7 +18,7 @@
 - 所有请求在 drain deadline 前完成；
 - 模拟器强制 GPU、batch 和 KV cache 容量约束。
 
-TTFT/TPOT 超预算属于请求级诊断指标，不会自动使场景失效。
+TTFT/TPOT 超预算属于请求级诊断指标，不会自动使场景失效，也不会进入标量分数。
 
 ## 提交契约
 
@@ -36,6 +36,13 @@ def decide_actions(observation: dict) -> list[dict]:
 
 缺失、重复、格式错误、非法区域或超出等待窗口的动作会被拒绝。策略不得读取 trusted references、推断 hidden 场景身份或在 episode 之间保留状态。
 
+默认情况下，Linux 上的候选执行由 `bubblewrap` 隔离：临时 workspace 只暂存 worker 与候选
+运行所需文件，worker 通过带认证的 `AF_UNIX` socket 通信。受保护的评测资产位于该
+namespace 之外，因此候选无法读取 `verification/scenario_config.json`、
+`references/workload_fixtures.json` 或 `verification/trusted_reference_results.json`。
+当 Linux 或 `bubblewrap` 不可用时，安全模式 fail closed。`--unsafe-local` 只是开发
+专用通道，不能作为候选隔离已验证的证据。
+
 ## 观测
 
 策略能看到当前时间、各区域当前及预测碳强度、区域容量和负载、KV cache 使用、RTT、pending 请求的 ID、到达时间、最晚释放时间、输入长度和源区域。
@@ -43,6 +50,10 @@ def decide_actions(observation: dict) -> list[dict]:
 策略看不到输出长度、真实未来碳强度、未来到达请求和 hidden 场景参数。
 
 ## 评分
+
+`baseline/lowest_carbon_region.py` 是额外的非参考 sanity baseline：它把每个 pending
+请求路由到观测中当前碳强度最低的区域，平局按 region id 字典序解决，并立即释放；
+它不参与评分。
 
 令 `C_RR` 和 `C_CAND` 分别为同一场景中 RoundRobin 与候选策略的运行碳排克数：
 
@@ -55,6 +66,8 @@ benchmark 的标量分数是归一化适配；论文报告碳排节省，并未�
 
 RoundRobin 为 0 分；碳排降低 10% 为 10 分。只有 20 个场景全部有效时，combined score 才是
 场景分数的均值；否则为 `-1e18`。
+
+TTFT/TPOT 仅作为诊断指标：既不会使场景失效，也不会进入标量分数。
 
 ## 碳排口径
 
@@ -70,7 +83,10 @@ BurstGPT (`arXiv:2401.17644`, CC BY 4.0) 提供派生 workload；Carbon-SLO 提�
 
 ```bash
 python verification/evaluator.py scripts/init.py
+python verification/evaluator.py baseline/lowest_carbon_region.py
 python -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling/tests -v
 ```
 
-starter 是 RoundRobin 参考策略，预期有效且分数为 0。
+starter 是 RoundRobin 参考策略，预期有效且分数为 0。在修复后的 simulator 上，这个
+非参考的最低碳区域 baseline 分数为 `26.10676652150089`；评审中旧值 `25.63` 早于
+simulator 修复。

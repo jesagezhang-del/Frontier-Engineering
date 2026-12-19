@@ -73,6 +73,7 @@ class GPUState:
     prefill_until_s: float = 0.0
     last_phase: str = "idle"
     busy_s_this_tick: float = 0.0
+    busy_intervals_this_tick: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def decoding(self) -> list[RequestState]:
@@ -588,13 +589,10 @@ class LLMServingSimulator:
             req.kv_reserved_tokens = req.input_tokens + req.output_tokens
             gpu.kv_reserved_tokens += req.kv_reserved_tokens
             gpu.running[req.request_id] = req
-            req.prefill_started_at_s = now_s
             req.decode_progress = 0.0
             req.generated_tokens = 0
 
         state.queue[:0] = deferred
-        for gpu in state.gpus:
-            self._start_prefill_batch(region, gpu, now_s)
 
     def _start_prefill_batch(self, region: str, gpu: GPUState, now_s: float) -> None:
         if gpu.prefill_until_s > now_s + EPS:
@@ -604,7 +602,6 @@ class LLMServingSimulator:
             for req in gpu.running.values()
             if (
                 req.phase == "prefill"
-                and req.prefill_started_at_s is not None
                 and req.prefill_completed_at_s is None
             )
         ]
@@ -652,98 +649,214 @@ class LLMServingSimulator:
         )
         first_token_s = now_s + duration_s + rtt_s
         for req in batch:
+            req.prefill_started_at_s = now_s
             req.first_token_at_s = first_token_s
             req.prefill_completed_at_s = now_s + duration_s
             req.last_step_at_s = first_token_s
 
-    def _progress(self, region: str, now_s: float) -> None:
-        """Advance one tick while integrating only elapsed GPU compute time.
+    @staticmethod
+    def _decode_context_tokens(req: RequestState) -> int:
+        """KV tokens represented by a request during an active decode step."""
 
-        A prefill engine step is charged when it is launched.  Decode is
-        charged from the actual first-token time, so network RTT is idle GPU
-        time rather than decode time.  The busy-time accumulator makes the
-        tick partition explicit: busy + idle == tick duration.
+        return max(0, req.input_tokens + req.generated_tokens)
+
+    @staticmethod
+    def _decode_reserved_tokens(req: RequestState) -> int:
+        """KV capacity reserved for a request over its full lifetime."""
+
+        return max(0, req.kv_reserved_tokens)
+
+    @staticmethod
+    def _ready_decoding(gpu: GPUState, now_s: float) -> list[RequestState]:
+        ready = [
+            req
+            for req in gpu.decoding
+            if req.first_token_at_s is not None
+            and req.first_token_at_s <= now_s + EPS
+            and req.generated_tokens < req.output_tokens
+        ]
+        return sorted(ready, key=lambda req: req.request_id)
+
+    def _settle_prefills(self, gpu: GPUState, now_s: float) -> None:
+        """Move prefills completed by ``now_s`` into first-token/decode state."""
+
+        for req in gpu.running.values():
+            if (
+                req.phase == "prefill"
+                and req.prefill_completed_at_s is not None
+                and req.prefill_completed_at_s <= now_s + EPS
+            ):
+                req.phase = "decode"
+                req.generated_tokens = 1
+                req.decode_progress = 0.0
+                req.decode_started_at_s = req.first_token_at_s
+                req.last_step_at_s = req.first_token_at_s
+
+        for req in list(gpu.decoding):
+            if (
+                req.output_tokens <= 1
+                and req.first_token_at_s is not None
+                and req.first_token_at_s <= now_s + EPS
+            ):
+                self._finish_request(req, req.first_token_at_s)
+
+    def _record_decode_interval(
+        self,
+        region: str,
+        gpu: GPUState,
+        batch: list[RequestState],
+        start_s: float,
+        end_s: float,
+    ) -> None:
+        """Charge one fixed-batch decode interval at its exact step rate."""
+
+        if end_s <= start_s + EPS or not batch:
+            return
+        total_kv = sum(self._decode_context_tokens(req) for req in batch)
+        step_ms = self._tpot_ms(len(batch), total_kv)
+        step_s = step_ms / 1000.0
+        active_s = end_s - start_s
+        steps = active_s / step_s
+        for req in batch:
+            req.decode_progress += steps
+        coeff = self.energy_cfg["coefficients"]
+        step_j = (
+            float(coeff["e0"])
+            + float(coeff["e_d"]) * len(batch)
+            + float(coeff["e_kv"]) * total_kv
+        )
+        decode_j = max(0.0, step_j) * steps
+
+        gpu.active_energy_j += decode_j
+        gpu.decode_energy_j += decode_j
+        gpu.last_phase = "decode"
+        state = self.regions[region]
+        state.active_energy_j += decode_j
+        state.decode_energy_j += decode_j
+        self._add_carbon(region, decode_j, start_s, work=True)
+        self._record_busy_interval(gpu, start_s, end_s)
+
+        if len(batch) > int(self.latency_cfg["tpot"].get("bs_max", len(batch))):
+            self.extrapolation_warnings.add("decode_batch_size")
+        if total_kv > float(self.latency_cfg["tpot"].get("kv_max", total_kv)):
+            self.extrapolation_warnings.add("decode_total_kv")
+
+        for req in batch:
+            remaining = max(0, req.output_tokens - req.generated_tokens)
+            completed_steps = min(remaining, int(math.floor(req.decode_progress + EPS)))
+            req.generated_tokens += completed_steps
+            req.decode_progress -= completed_steps
+            req.last_step_at_s = end_s
+            if req.generated_tokens >= req.output_tokens:
+                # ``end_s`` is the earliest completion event for this fixed
+                # batch, so it is also the exact token completion timestamp.
+                self._finish_request(req, end_s)
+
+    def _progress(self, region: str, now_s: float) -> None:
+        """Advance one tick using non-overlapping GPU service intervals.
+
+        Prefill, decode and RTT/idle periods are processed as event boundaries.
+        Decode cannot run while prefill occupies the GPU. A decode batch keeps
+        its step rate only until the next request becomes ready, a request
+        completes, or the tick ends; at every such boundary batch size and
+        active decode KV are recomputed.
         """
 
-        state = self.regions[region]
         tick_end = now_s + self.tick_s
+        state = self.regions[region]
         for gpu in state.gpus:
-            if gpu.prefill_until_s > now_s + EPS:
-                busy_until = min(gpu.prefill_until_s, tick_end)
-                gpu.busy_s_this_tick += max(0.0, busy_until - now_s)
-                if gpu.prefill_until_s > tick_end + EPS:
-                    continue
-                gpu.prefill_until_s = 0.0
-            else:
-                gpu.prefill_until_s = 0.0
-
-            for req in gpu.running.values():
-                if (
-                    req.phase == "prefill"
-                    and req.first_token_at_s is not None
-                    and req.first_token_at_s <= tick_end + EPS
-                ):
-                    req.phase = "decode"
-                    req.generated_tokens = 1
-                    req.decode_started_at_s = req.first_token_at_s
-                    req.last_step_at_s = req.first_token_at_s
-                    if req.output_tokens <= 1:
-                        self._finish_request(req, req.first_token_at_s)
-
-            decode = gpu.decoding
-            if not decode:
+            cursor = now_s
+            while cursor < tick_end - EPS:
+                self._settle_prefills(gpu, cursor)
                 self._remove_done(gpu)
-                self._start_prefill_batch(region, gpu, tick_end)
-                continue
 
-            total_kv = gpu.kv_reserved_tokens
-            step_ms = self._tpot_ms(len(decode), total_kv)
-            eligible = [max(now_s, req.decode_started_at_s or now_s) for req in decode]
-            first_decode_at = min(eligible)
-            finish_times: list[float] = []
-            for req, ready_at in zip(decode, eligible):
-                remaining_steps = max(1, req.output_tokens - req.generated_tokens)
-                finish_times.append(ready_at + remaining_steps * step_ms / 1000.0)
-            decode_busy_until = min(tick_end, max(finish_times))
-            active_s = max(0.0, decode_busy_until - first_decode_at)
-            gpu.busy_s_this_tick += active_s
+                # A prefill launched in an earlier tick still occupies the GPU.
+                # Record that service interval before considering decode work.
+                if gpu.prefill_until_s > cursor + EPS:
+                    prefill_end = min(gpu.prefill_until_s, tick_end)
+                    self._record_busy_interval(gpu, cursor, prefill_end)
+                    cursor = prefill_end
+                    continue
 
-            steps = active_s * 1000.0 / step_ms
-            coeff = self.energy_cfg["coefficients"]
-            step_j = (
-                float(coeff["e0"])
-                + float(coeff["e_d"]) * len(decode)
-                + float(coeff["e_kv"]) * total_kv
-            )
-            decode_j = max(0.0, step_j) * steps
-            gpu.active_energy_j += decode_j
-            gpu.decode_energy_j += decode_j
-            gpu.last_phase = "decode"
-            state.active_energy_j += decode_j
-            state.decode_energy_j += decode_j
-            self._add_carbon(region, decode_j, decode_busy_until, work=True)
-
-            if len(decode) > int(self.latency_cfg["tpot"].get("bs_max", len(decode))):
-                self.extrapolation_warnings.add("decode_batch_size")
-            if total_kv > float(self.latency_cfg["tpot"].get("kv_max", total_kv)):
-                self.extrapolation_warnings.add("decode_total_kv")
-
-            for req, ready_at, finish_at in zip(decode, eligible, finish_times):
-                req_available_s = max(0.0, min(decode_busy_until, finish_at) - ready_at)
-                req_steps = req_available_s * 1000.0 / step_ms
-                req.decode_progress += req_steps
-                remaining_steps = max(0, req.output_tokens - req.generated_tokens)
-                if req_steps + EPS >= remaining_steps:
-                    req.generated_tokens = req.output_tokens
-                    self._finish_request(req, finish_at)
-                else:
-                    req.generated_tokens = min(
-                        req.output_tokens,
-                        req.generated_tokens + int(math.floor(req_steps + EPS)),
+                batch = self._ready_decoding(gpu, cursor)
+                if batch:
+                    step_ms = self._tpot_ms(
+                        len(batch),
+                        sum(self._decode_context_tokens(req) for req in batch),
                     )
-                req.last_step_at_s = min(decode_busy_until, finish_at)
+                    step_s = step_ms / 1000.0
+                    next_ready = min(
+                        (
+                            req.first_token_at_s
+                            for req in gpu.decoding
+                            if req.first_token_at_s is not None
+                            and req.first_token_at_s > cursor + EPS
+                        ),
+                        default=tick_end,
+                    )
+                    finish_times = [
+                        cursor
+                        + max(
+                            0.0,
+                            (
+                                req.output_tokens
+                                - req.generated_tokens
+                                - req.decode_progress
+                            )
+                            * step_s,
+                        )
+                        for req in batch
+                    ]
+                    boundary = min(tick_end, next_ready, min(finish_times))
+                    self._record_decode_interval(
+                        region, gpu, batch, cursor, boundary
+                    )
+                    cursor = boundary
+                    self._remove_done(gpu)
+                    continue
+
+                waiting = [
+                    req
+                    for req in gpu.running.values()
+                    if req.phase == "prefill" and req.prefill_completed_at_s is None
+                ]
+                if waiting:
+                    self._start_prefill_batch(region, gpu, cursor)
+                    if gpu.prefill_until_s > cursor + EPS:
+                        prefill_end = min(gpu.prefill_until_s, tick_end)
+                        self._record_busy_interval(gpu, cursor, prefill_end)
+                        cursor = prefill_end
+                        continue
+
+                # Prefill can finish before the first token traverses the
+                # network. RTT is GPU-idle time, so wake at the earliest token
+                # arrival instead of swallowing the rest of the tick.
+                first_ready = min(
+                    (
+                        req.first_token_at_s
+                        for req in gpu.running.values()
+                        if req.first_token_at_s is not None
+                        and req.first_token_at_s > cursor + EPS
+                        and req.generated_tokens < req.output_tokens
+                    ),
+                    default=None,
+                )
+                if first_ready is not None and first_ready < tick_end - EPS:
+                    cursor = first_ready
+                    continue
+
+                # If no decode work is ready, leave the remainder idle. New
+                # prefill batches are admitted at the next scheduling boundary.
+                cursor = tick_end
+
             self._remove_done(gpu)
-            self._start_prefill_batch(region, gpu, tick_end)
+
+    @staticmethod
+    def _record_busy_interval(gpu: GPUState, start_s: float, end_s: float) -> None:
+        if end_s <= start_s + EPS:
+            return
+        gpu.busy_intervals_this_tick.append((start_s, end_s))
+        gpu.busy_s_this_tick += end_s - start_s
 
     def _remove_done(self, gpu: GPUState) -> None:
         for req in [req for req in gpu.running.values() if req.phase == "done"]:
@@ -757,16 +870,69 @@ class LLMServingSimulator:
         req.completed_at_s = completed_at_s
         self.completed.append(req)
 
+    def _audit_tick(self, now_s: float, dt_s: float) -> None:
+        """Fail closed if a GPU's claimed intervals do not partition the tick."""
+
+        tick_end = now_s + dt_s
+        for state in self.regions.values():
+            for gpu in state.gpus:
+                intervals = sorted(gpu.busy_intervals_this_tick)
+                previous_end = now_s
+                for start_s, end_s in intervals:
+                    if start_s < now_s - EPS or end_s > tick_end + EPS:
+                        raise RuntimeError(
+                            f"GPU {gpu.gpu_id} has a busy interval outside the tick"
+                        )
+                    if start_s < previous_end - EPS:
+                        raise RuntimeError(
+                            f"GPU {gpu.gpu_id} has overlapping busy intervals"
+                        )
+                    previous_end = max(previous_end, end_s)
+                busy_s = self._busy_union_s(gpu, now_s, tick_end)
+                if busy_s < -EPS or busy_s > dt_s + EPS:
+                    raise RuntimeError(
+                        f"GPU {gpu.gpu_id} busy time {busy_s:.9f}s exceeds tick {dt_s:.9f}s"
+                    )
+                gpu.busy_s_this_tick = busy_s
+
     def _begin_tick(self) -> None:
         for state in self.regions.values():
             for gpu in state.gpus:
                 gpu.busy_s_this_tick = 0.0
+                gpu.busy_intervals_this_tick.clear()
+
+    @staticmethod
+    def _busy_union_s(
+        gpu: GPUState, interval_start_s: float, interval_end_s: float
+    ) -> float:
+        clipped = sorted(
+            (max(interval_start_s, start), min(interval_end_s, end))
+            for start, end in gpu.busy_intervals_this_tick
+            if end > interval_start_s + EPS and start < interval_end_s - EPS
+        )
+        total = 0.0
+        current_start: float | None = None
+        current_end: float | None = None
+        for start, end in clipped:
+            if end <= start + EPS:
+                continue
+            if current_start is None:
+                current_start, current_end = start, end
+            elif start <= current_end + EPS:
+                current_end = max(current_end, end)
+            else:
+                total += current_end - current_start
+                current_start, current_end = start, end
+        if current_start is not None and current_end is not None:
+            total += current_end - current_start
+        return min(interval_end_s - interval_start_s, max(0.0, total))
 
     def _accumulate_idle(self, now_s: float, dt_s: float) -> None:
         for rid in self.region_order:
             state = self.regions[rid]
             for gpu in state.gpus:
-                idle_s = max(0.0, dt_s - min(dt_s, gpu.busy_s_this_tick))
+                busy_s = self._busy_union_s(gpu, now_s, now_s + dt_s)
+                idle_s = max(0.0, dt_s - busy_s)
                 if idle_s <= EPS:
                     continue
                 idle_j = float(self.energy_cfg["idle_w_per_gpu"]) * idle_s
@@ -799,6 +965,7 @@ class LLMServingSimulator:
                 for rid in self.region_order:
                     self._admit(rid, now_s)
                     self._progress(rid, now_s)
+                self._audit_tick(now_s, self.tick_s)
                 self._accumulate_idle(now_s, self.tick_s)
                 now_s = round(now_s + self.tick_s, 6)
                 continue
@@ -816,6 +983,7 @@ class LLMServingSimulator:
             for rid in self.region_order:
                 self._admit(rid, now_s)
                 self._progress(rid, now_s)
+            self._audit_tick(now_s, self.tick_s)
             self._accumulate_idle(now_s, self.tick_s)
 
             now_s = round(now_s + self.tick_s, 6)

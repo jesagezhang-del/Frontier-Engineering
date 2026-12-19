@@ -30,7 +30,12 @@ from benchmark_core import (  # noqa: E402
     evaluation_provenance,
     score_scenario,
 )
-from policy_runner import WorkerFailure, run_candidate_on_episode  # noqa: E402
+from policy_runner import (  # noqa: E402
+    IsolationUnavailable,
+    WorkerFailure,
+    run_candidate_on_episode,
+    validate_isolation_backend,
+)
 from simulator import (  # noqa: E402
     EpisodeResult,
     load_fixture,
@@ -162,8 +167,13 @@ def evaluate(
     candidate_path: Path,
     *,
     scenario_ids: list[str] | None = None,
+    unsafe_local: bool = False,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     started = time.monotonic()
+    # This must be the first substantive evaluator action. In particular, do
+    # not load public/trusted assets or inspect scenarios before establishing
+    # that the requested candidate isolation mode is available.
+    validate_isolation_backend(unsafe_local=unsafe_local)
     public = load_public_config()
     all_ids = load_scenario_ids()
     ids = scenario_ids or all_ids
@@ -194,6 +204,7 @@ def evaluate(
                 candidate_path,
                 scenario_id=scenario_id,
                 config=public,
+                unsafe_local=unsafe_local,
             )
         except Exception as exc:
             traceback_text = traceback.format_exc()
@@ -266,6 +277,9 @@ def evaluate(
         "candidate_episodes": candidate_rows,
         "worker_failures": failures,
         "reference_cache_status": cache_status,
+        "worker_isolation": (
+            "unsafe-local" if unsafe_local else "bubblewrap-af-unix"
+        ),
         "evaluation_provenance": evaluation_provenance(public),
         "scoring_note": (
             "combined_score is a benchmark-normalized adaptation of Carbon-SLO's "
@@ -304,9 +318,25 @@ def main() -> int:
         default=None,
         help="Optional scenario id for debugging; repeat to select multiple scenarios",
     )
+    parser.add_argument(
+        "--unsafe-local",
+        action="store_true",
+        help=(
+            "Development-only escape hatch: run candidates on the host filesystem "
+            "and localhost TCP. Do not use as evidence of candidate isolation."
+        ),
+    )
     args = parser.parse_args()
 
-    metrics, artifacts = evaluate(Path(args.program), scenario_ids=args.scenario)
+    try:
+        metrics, artifacts = evaluate(
+            Path(args.program),
+            scenario_ids=args.scenario,
+            unsafe_local=args.unsafe_local,
+        )
+    except IsolationUnavailable as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if args.metrics_out:
         _write_json(Path(args.metrics_out), metrics)
     if args.artifacts_out:

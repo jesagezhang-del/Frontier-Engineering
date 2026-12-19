@@ -43,6 +43,10 @@ TTFT；prefill batch 和 KV cache 压力也会抬高 TPOT。反过来，完全�
 Evaluator 只有 `RoundRobinPolicy` 一个参考策略，候选策略与它在完全相同的 episode
 workload 上比较。
 
+额外发布的 `baseline/lowest_carbon_region.py` 是当前最低碳区域 sanity baseline，
+只用于对照，不参与评分参考。它把每个 pending 请求路由到观测中当前碳强度最低的区域，
+平局时按 region id 字典序决定，并且不会替代 `RoundRobinPolicy`。
+
 来源、固定 revision、哈希和保真度限制见 `references/PROVENANCE.md` 与
 `references/provenance.json`。
 
@@ -130,6 +134,7 @@ source .venvs/frontier-eval-driver/bin/activate
 ```bash
 python verification/validate_provenance.py
 python verification/evaluator.py scripts/init.py
+python verification/evaluator.py baseline/lowest_carbon_region.py
 python -m unittest discover -s tests -v
 ```
 
@@ -147,12 +152,21 @@ python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareL
 ```
 
 starter 就是 RoundRobin 参考策略，必须得到精确的 0 分。有效策略应在所有场景有效的
-前提下把运行碳排降到同 workload 的 RoundRobin 以下。
+前提下把运行碳排降到同 workload 的 RoundRobin 以下。在修复后的 simulator 上，这个
+非参考的最低碳区域 sanity baseline 分数为 `26.10676652150089`（平均运行碳排
+`229.18301905 g`，RoundRobin 为 `311.6824798 g`）。评审中旧的 `25.63` 早于
+simulator 时间核算和 fractional progress 修复。
 
 ## 隔离和限制
 
-worker 子进程隔离评分状态并重定向 stdout，但它不是安全沙箱。托管评测必须增加容器、
-文件系统、进程和网络隔离。
+默认 worker 路径在支持 `bubblewrap` 的 Linux 上隔离候选的文件系统、进程和网络访问。
+临时 workspace 只放入候选、worker 协议和启动所需 runtime，evaluator 资产不会暴露到该
+namespace 中。worker 通过带认证的 `AF_UNIX` socket 与 evaluator 通信，候选 stdout
+会被重定向。
+
+当 Linux 或 `bubblewrap` 不可用时，安全模式会 fail closed。开发专用的
+`--unsafe-local` 会在宿主文件系统上运行，不能作为候选隔离已验证的证据。托管评测仍需
+提供外层容器和平台级控制。
 
 模拟器是仅用 CPU 的分析模型，不启动真实 GPU 或 vLLM，也不复现 Carbon-SLO 的完整
 16 数据中心拓扑和真实碳强度遥测。结果不能被描述为生产环境的实测节能。

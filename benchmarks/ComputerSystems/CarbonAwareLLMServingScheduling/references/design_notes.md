@@ -230,25 +230,25 @@ Key SHA256 values for the current assets:
 
 ```text
 references/config.json
-edcf8dadbbb286aa3558d562d63c15aabc361a67df263303800351d84071a79a
+a089539e520e0ec869b81921fbcd7928cb97d3261637eadb9149541f2e920ff7
 
 references/workload_fixtures.json
 5454d6dc011d9f84c586363b12999f338e08fc2f1fb73dd67d8cbb71d0fcc288
 
 verification/scenario_config.json
-4838535cd4600987c2d6db3926744772b2bf2f5e3026b1a5d5d5a9e3632a6341
+116c42d22b04ed95224c6efeccb29cd61e2f43d0b15d8d5fa8ffc86bebd41b8d
 
 verification/simulator.py
-824ac5ea6f6bc1852736b9f71b98176773b7a408b50be87354ec499706f93491
+4d209f2797e1b95c222eb7f414181e69fa2a632cde5f8f05e5a7871cccd1f625
 
 verification/benchmark_core.py
-39709d009a2da48fa0e04374d4a3b3cbbd68b8c892b9ab3c75be48ff1436c191
+809d394c422e36b7e85fcb6a4870d63631873b0067aae9625f9a93b8090014e9
 ```
 
 The current trusted reference cache has input fingerprint:
 
 ```text
-cb6fa3720b81ebc9ecdea051bd85ec0ff401dcbbf288c7eda73b91730a98a021
+ad43a64b5ba0f1d269549a8da1d5f37d4e270fe6aadb5acf23b42e193488d506
 ```
 
 From the task directory:
@@ -269,17 +269,21 @@ python -m unittest discover \
 
 ## 9. Worker and security boundary
 
-The evaluator starts a worker subprocess for each episode, uses an authenticated
-local socket handshake, validates response frames, limits message sizes and
-decision time, redirects candidate stdout, and disposes of the worker after the
-episode. This prevents accidental state leakage and separates scoring state
-from the candidate process.
+The evaluator starts a worker subprocess for each episode. By default, Linux
+candidate execution runs behind a `bubblewrap` filesystem, process, and network
+namespace. The temporary workspace stages only `worker.py`, the candidate
+source, and the runtime files needed to launch them; protected evaluator assets
+remain outside the namespace. The worker uses an authenticated `AF_UNIX`
+socket, validates response frames, limits message sizes and decision time,
+redirects candidate stdout, and disposes of the worker after the episode.
 
-It is **not** a security sandbox. A hosted evaluator must add container,
-filesystem, process, and network isolation. The candidate is expected not to
-read trusted reference files or attempt to infer hidden scenario identities;
-such behavior is outside the benchmark contract and must not be treated as a
-valid optimization strategy.
+Secure mode fails closed on platforms without Linux and `bubblewrap`. The
+development-only `--unsafe-local` path runs the worker on the host filesystem
+and localhost TCP; it must not be cited as evidence that candidate isolation
+works. Hosted evaluation must still provide its outer container and platform
+controls. The isolation regression test probes the three protected files by
+absolute, relative, parent-escape, and symlink paths, and also checks subprocess
+reads and localhost network access.
 
 ## 10. Known limitations
 
