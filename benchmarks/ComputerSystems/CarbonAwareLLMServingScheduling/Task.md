@@ -77,7 +77,11 @@ scenario parameters.
 
 The evaluator loads 20 fixed scenarios (12 dev, 8 holdout), runs the candidate
 in a worker subprocess, validates actions, and simulates each episode. The only
-reference is the Carbon-SLO-style sorted-region `RoundRobinPolicy`.
+reference is the Carbon-SLO-style sorted-region `RoundRobinPolicy`. Request IDs
+are episode-local opaque values of the form `req_<16 lowercase hex>` and do not
+encode window, scenario, seed, or source-row identity. The public fixed holdout
+is not a cryptographic secret; the benchmark does not claim generalization to
+unseen instances unless a genuinely hidden holdout is introduced later.
 
 `baseline/lowest_carbon_region.py` is an additional non-reference sanity
 baseline. It routes each pending request to the observed region with the
@@ -133,6 +137,17 @@ and limitations.
 
 ## Required Local Tests
 
+Secure evaluation requires Linux with a working `bubblewrap` (`bwrap`) backend.
+The default evaluator fails closed with exit code `2` when either is unavailable.
+`--unsafe-local` is development-only and is not acceptable evidence for isolated
+security or formal baseline runs. Check the prerequisites first:
+
+```bash
+uname -a
+command -v bwrap
+bwrap --version
+```
+
 From the task directory:
 
 ```bash
@@ -149,6 +164,8 @@ python -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingS
 python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareLLMServingScheduling algorithm.iterations=0
 ```
 
-The starter is the RoundRobin reference and must score 0. On the corrected
-simulator, the non-reference lowest-carbon-region baseline scores
-`26.10676652150089`, versus the pre-fix review value `25.63`.
+The starter is the RoundRobin reference and must score 0. On
+`3841947f03be2d5e940498bf76f009d470345fd1`, the non-reference
+lowest-carbon-region baseline scores `26.110212335932783` (mean carbon
+`229.1408997 g` versus RoundRobin `311.6403604 g`), versus the pre-fix review
+value `25.63`.

@@ -91,8 +91,12 @@ the scenario.
 
 The evaluator runs 12 development scenarios and 8 holdout scenarios. Each
 scenario has a fixed BurstGPT-derived window, deterministic synthetic carbon
-tape, capacity profile, and seed. Holdout naming reduces convenience overfitting
-but is not cryptographic secrecy because the evaluator is public.
+tape, capacity profile, and seed. The request identifier is an episode-local
+opaque value of the form `req_<16 lowercase hex>`; it is not a window index and
+does not encode scenario, seed, or source-row identity. Holdout naming and opaque
+IDs reduce convenience overfitting, but the fixed public holdout is not a
+cryptographic secret. This benchmark does not claim generalization to unseen
+workload instances unless a genuinely hidden holdout is introduced later.
 
 Let `C_RR` and `C_CAND` be operational carbon in grams for RoundRobin and the
 candidate on the same scenario:
@@ -134,6 +138,20 @@ a complete reproduction of the broader accounting in Carbon-SLO.
 
 ## Environment
 
+> **Secure evaluation prerequisite:** the default evaluator requires Linux with
+> a working `bubblewrap` (`bwrap`) installation. It fails closed with exit code
+> `2` when Linux or `bubblewrap` is unavailable. `--unsafe-local` is development
+> only; it does not provide equivalent isolation and must not be used for
+> security or formal baseline evidence.
+
+Check the Linux sandbox prerequisites before running any evaluator command:
+
+```bash
+uname -a
+command -v bwrap
+bwrap --version
+```
+
 - Python 3.10 or newer.
 - The evaluator uses only the Python standard library; no third-party packages are required.
 - No GPU, vLLM, Docker, or BurstGPT CSV download is required for normal evaluation.
@@ -150,6 +168,12 @@ The direct evaluator commands below do not require this driver environment. If t
 environment is already active, the activation step can be skipped.
 
 ## Local Run
+
+The commands below use the default isolated evaluator. Do not add
+`--unsafe-local` when collecting security or baseline evidence. On Linux,
+install `bubblewrap` if the checks above report it is missing (Debian/Ubuntu
+example: `sudo apt-get update && sudo apt-get install -y bubblewrap`).
+The repository's Linux CI workflow runs the same checks and the commands below.
 
 From the task directory:
 
@@ -182,9 +206,10 @@ python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareL
 The starter is the RoundRobin reference and must score exactly 0. A useful policy
 must remain valid and reduce operational carbon below the same-workload RoundRobin
 reference. On the corrected simulator, the non-reference lowest-carbon-region
-sanity baseline scores `26.10676652150089` (mean operational carbon
-`229.18301905 g` versus RoundRobin `311.6824798 g`). The earlier review value
-`25.63` predates the simulator time-accounting and fractional-progress fixes.
+sanity baseline scores `26.110212335932783` (mean operational carbon
+`229.1408997 g` versus RoundRobin `311.6403604 g`) on commit
+`3841947f03be2d5e940498bf76f009d470345fd1`. The earlier review value `25.63`
+predates the simulator time-accounting and fractional-progress fixes.
 
 ## Isolation and Limitations
 

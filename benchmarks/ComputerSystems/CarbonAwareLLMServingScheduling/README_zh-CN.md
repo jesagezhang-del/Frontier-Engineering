@@ -77,8 +77,11 @@ def decide_actions(observation: dict) -> list[dict]:
 ## 评测
 
 评测包含 12 个 dev 场景和 8 个 holdout 场景。每个场景有固定的 BurstGPT 派生窗口、
-确定性合成碳强度 tape、容量 profile 和 seed。Holdout 命名用于降低便利性过拟合，但
-evaluator 是公开的，因此它不是密码学意义上的秘密。
+确定性合成碳强度 tape、容量 profile 和 seed。请求 ID 是 episode 内生成的 opaque
+值 `req_<16 位小写十六进制>`，不是 window index，也不编码 scenario、seed 或源行身份。
+Holdout 命名和 opaque ID 只能降低便利性过拟合；固定公开 holdout 不是密码学秘密。
+除非未来引入真正隐藏的 holdout，本 benchmark **不声称** 对 unseen workload 实例具备
+泛化能力。
 
 令 `C_RR` 和 `C_CAND` 分别为同一场景中 RoundRobin 与候选策略的运行碳排克数：
 
@@ -112,6 +115,19 @@ host 能耗、制造、隐含和报废阶段排放。它不是完整生命周期
 
 ## 环境准备
 
+> **默认安全评测前置条件：** evaluator 需要 Linux 和可用的
+> `bubblewrap`（`bwrap`）。缺少 Linux 或 `bubblewrap` 时，默认 evaluator 会
+> fail closed，并以退出码 `2` 失败。`--unsafe-local` 仅用于开发，不提供等价隔离，
+> 不能作为安全验证或正式 baseline 证据。
+
+运行任何 evaluator 命令前，先检查 Linux 沙箱前置条件：
+
+```bash
+uname -a
+command -v bwrap
+bwrap --version
+```
+
 - Python 3.10 或更高版本。
 - evaluator 仅使用 Python 标准库，不需要第三方包。
 - 正常运行 evaluator 不需要 GPU、vLLM、Docker，也不需要下载 BurstGPT CSV。
@@ -128,6 +144,11 @@ source .venvs/frontier-eval-driver/bin/activate
 只有 fixture 逐字节重建检查需要源 CSV。
 
 ## 本地运行
+
+以下命令使用默认的 isolated evaluator。收集安全或 baseline 证据时不要添加
+`--unsafe-local`。如果上面的检查显示 `bubblewrap` 缺失，在 Linux 上可执行
+`sudo apt-get update && sudo apt-get install -y bubblewrap`（Debian/Ubuntu）。
+仓库中的 Linux CI workflow 会执行相同的检查和命令。
 
 在任务目录下：
 
@@ -153,9 +174,11 @@ python -m frontier_eval task=unified task.benchmark=ComputerSystems/CarbonAwareL
 
 starter 就是 RoundRobin 参考策略，必须得到精确的 0 分。有效策略应在所有场景有效的
 前提下把运行碳排降到同 workload 的 RoundRobin 以下。在修复后的 simulator 上，这个
-非参考的最低碳区域 sanity baseline 分数为 `26.10676652150089`（平均运行碳排
-`229.18301905 g`，RoundRobin 为 `311.6824798 g`）。评审中旧的 `25.63` 早于
-simulator 时间核算和 fractional progress 修复。
+非参考的最低碳区域 sanity baseline 在 commit
+`3841947f03be2d5e940498bf76f009d470345fd1` 上的分数为
+`26.110212335932783`（平均运行碳排 `229.1408997 g`，RoundRobin 为
+`311.6403604 g`）。评审中旧的 `25.63` 早于 simulator 时间核算和 fractional
+progress 修复。
 
 ## 隔离和限制
 

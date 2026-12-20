@@ -34,7 +34,7 @@ def decide_actions(observation: dict) -> list[dict]:
 
 每个请求恰好返回一个动作，动作只能包含三个字段：`request_id`、`region`、`release_at_s`。区域只能是 `br_south`、`us_pjm`、`us_miso`、`jp_tokyo`。释放时间必须有限，并满足 `arrived_at_s <= release_at_s <= latest_release_s`。
 
-缺失、重复、格式错误、非法区域或超出等待窗口的动作会被拒绝。策略不得读取 trusted references、推断 hidden 场景身份或在 episode 之间保留状态。
+缺失、重复、格式错误、非法区域或超出等待窗口的动作会被拒绝。策略不得读取 trusted references、推断 hidden 场景身份或在 episode 之间保留状态。请求 ID 是 episode 内生成的 opaque `req_<16 位小写十六进制>`，不编码 window、scenario、seed 或源行身份。公开固定 holdout 不是密码学秘密；除非未来引入真正隐藏的 holdout，本 benchmark 不声称对 unseen 实例具备泛化能力。
 
 默认情况下，Linux 上的候选执行由 `bubblewrap` 隔离：临时 workspace 只暂存 worker 与候选
 运行所需文件，worker 通过带认证的 `AF_UNIX` socket 通信。受保护的评测资产位于该
@@ -81,12 +81,25 @@ BurstGPT (`arXiv:2401.17644`, CC BY 4.0) 提供派生 workload；Carbon-SLO 提�
 
 ## 本地验证
 
+安全评测需要 Linux 和可用的 `bubblewrap`（`bwrap`）后端。缺少任一项时，默认 evaluator
+会 fail closed，并以退出码 `2` 失败。`--unsafe-local` 仅用于开发，不能作为安全隔离
+或正式 baseline 证据。先检查前置条件：
+
+```bash
+uname -a
+command -v bwrap
+bwrap --version
+```
+
+然后在任务目录下运行：
+
 ```bash
 python verification/evaluator.py scripts/init.py
 python verification/evaluator.py baseline/lowest_carbon_region.py
 python -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling/tests -v
 ```
 
-starter 是 RoundRobin 参考策略，预期有效且分数为 0。在修复后的 simulator 上，这个
-非参考的最低碳区域 baseline 分数为 `26.10676652150089`；评审中旧值 `25.63` 早于
-simulator 修复。
+starter 是 RoundRobin 参考策略，预期有效且分数为 0。在
+`3841947f03be2d5e940498bf76f009d470345fd1` 上，这个非参考的最低碳区域
+baseline 分数为 `26.110212335932783`（平均碳排 `229.1408997 g`，RoundRobin
+为 `311.6403604 g`）；评审中旧值 `25.63` 早于 simulator 修复。

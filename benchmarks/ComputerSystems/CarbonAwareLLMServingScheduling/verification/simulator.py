@@ -18,6 +18,7 @@ import hashlib
 import heapq
 import json
 import math
+import secrets
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +38,7 @@ class CandidateRejected(Exception):
 @dataclass
 class RequestState:
     request_id: str
+    sequence: int
     arrived_at_s: float
     latest_release_s: float
     input_tokens: int
@@ -89,7 +91,7 @@ class RegionState:
     region_id: str
     gpus: list[GPUState] = field(default_factory=list)
     queue: list[RequestState] = field(default_factory=list)
-    release_heap: list[tuple[float, str, RequestState]] = field(default_factory=list)
+    release_heap: list[tuple[float, int, RequestState]] = field(default_factory=list)
     active_energy_j: float = 0.0
     idle_energy_j: float = 0.0
     prefill_energy_j: float = 0.0
@@ -262,6 +264,7 @@ class LLMServingSimulator:
         self.config = config
         self.scenario = scenario
         self.fixture = fixture
+        self._request_id_salt = secrets.token_bytes(16)
         self.region_order = list(config["region_order"])
         self.region_cfg = config["regions"]
         self.capacity = scenario["capacity"]
@@ -328,7 +331,11 @@ class LLMServingSimulator:
     def _build_requests(self, fixture: dict[str, Any]) -> None:
         window = fixture["windows"][int(self.scenario["window_index"])]
         copies = int(self.scenario["load_scale"])
-        local_id = 0
+        # Request ids use a fresh random salt plus a monotonic internal
+        # sequence number. They expose no window/scenario/split/seed/
+        # source-row/copy identity and cannot be mapped back to the public
+        # scenario_config.json before or during evaluation.
+        sequence = 0
         window_end_s = self.window_start_s + self.arrival_window_s
         for source_idx, row in enumerate(window["requests"]):
             source_arrived, input_tokens, output_tokens = float(row[0]), int(row[1]), int(row[2])
@@ -336,9 +343,12 @@ class LLMServingSimulator:
                 continue
             arrived = round(source_arrived - self.window_start_s, 6)
             for copy_idx in range(copies):
-                local_id += 1
+                request_digest = hashlib.sha256(
+                    self._request_id_salt + f"|{sequence}".encode("utf-8")
+                ).hexdigest()[:16]
                 req = RequestState(
-                    request_id=f"w{int(self.scenario['window_index']):02d}_r{local_id:06d}",
+                    request_id=f"req_{request_digest}",
+                    sequence=sequence,
                     arrived_at_s=arrived,
                     latest_release_s=round(arrived + self.max_wait_s, 6),
                     input_tokens=max(1, input_tokens),
@@ -346,7 +356,11 @@ class LLMServingSimulator:
                     source_region=self._source_region(source_idx * copies + copy_idx),
                 )
                 self.requests.append(req)
-        self.requests.sort(key=lambda r: (r.arrived_at_s, r.request_id))
+                sequence += 1
+        # Do not sort by the opaque id: request ids must never become an
+        # implicit ordering signal. The internal sequence number preserves the
+        # deterministic arrival/source order while ids stay opaque.
+        self.requests.sort(key=lambda r: (r.arrived_at_s, r.sequence))
 
     def _region_slots(self, region: str) -> int:
         return int(self.capacity["gpus"][region]) * int(self.capacity["batch_limit"])
@@ -478,7 +492,7 @@ class LLMServingSimulator:
             req.release_at_s = release
             req.phase = "waiting"
             self.assigned_ids.add(req.request_id)
-            heapq.heappush(self.regions[region].release_heap, (release, req.request_id, req))
+            heapq.heappush(self.regions[region].release_heap, (release, req.sequence, req))
         self.actions_received += len(parsed)
 
     def _ttft_ms(self, total_tokens: int, batch: int, sum_sq: float) -> float:
@@ -675,7 +689,7 @@ class LLMServingSimulator:
             and req.first_token_at_s <= now_s + EPS
             and req.generated_tokens < req.output_tokens
         ]
-        return sorted(ready, key=lambda req: req.request_id)
+        return sorted(ready, key=lambda req: req.sequence)
 
     def _settle_prefills(self, gpu: GPUState, now_s: float) -> None:
         """Move prefills completed by ``now_s`` into first-token/decode state."""
@@ -752,17 +766,20 @@ class LLMServingSimulator:
                 # batch, so it is also the exact token completion timestamp.
                 self._finish_request(req, end_s)
 
-    def _progress(self, region: str, now_s: float) -> None:
-        """Advance one tick using non-overlapping GPU service intervals.
+    def _progress(self, region: str, now_s: float, dt_s: float | None = None) -> None:
+        """Advance one interval using non-overlapping GPU service intervals.
 
         Prefill, decode and RTT/idle periods are processed as event boundaries.
         Decode cannot run while prefill occupies the GPU. A decode batch keeps
         its step rate only until the next request becomes ready, a request
-        completes, or the tick ends; at every such boundary batch size and
+        completes, or the interval ends; at every such boundary batch size and
         active decode KV are recomputed.
         """
 
-        tick_end = now_s + self.tick_s
+        interval_s = self.tick_s if dt_s is None else max(0.0, float(dt_s))
+        if interval_s <= EPS:
+            return
+        tick_end = now_s + interval_s
         state = self.regions[region]
         for gpu in state.gpus:
             cursor = now_s
@@ -951,7 +968,15 @@ class LLMServingSimulator:
         pending: list[RequestState] = []
         arrival_cursor = 0
 
+        # ``horizon`` is the inclusive drain deadline. Every processing
+        # interval is clipped to the remaining time, so no work, energy, or
+        # completion can be charged beyond that deadline.
         while now_s <= horizon + EPS:
+            remaining_s = horizon - now_s
+            dt_s = min(self.tick_s, max(0.0, remaining_s))
+            if dt_s <= EPS:
+                break
+
             while (
                 arrival_cursor < len(self.requests)
                 and self.requests[arrival_cursor].arrived_at_s <= now_s + EPS
@@ -964,10 +989,10 @@ class LLMServingSimulator:
                 self._move_released(now_s)
                 for rid in self.region_order:
                     self._admit(rid, now_s)
-                    self._progress(rid, now_s)
-                self._audit_tick(now_s, self.tick_s)
-                self._accumulate_idle(now_s, self.tick_s)
-                now_s = round(now_s + self.tick_s, 6)
+                    self._progress(rid, now_s, dt_s)
+                self._audit_tick(now_s, dt_s)
+                self._accumulate_idle(now_s, dt_s)
+                now_s = round(min(horizon, now_s + dt_s), 6)
                 continue
 
             if pending and now_s + EPS >= next_decision:
@@ -982,19 +1007,29 @@ class LLMServingSimulator:
             self._move_released(now_s)
             for rid in self.region_order:
                 self._admit(rid, now_s)
-                self._progress(rid, now_s)
-            self._audit_tick(now_s, self.tick_s)
-            self._accumulate_idle(now_s, self.tick_s)
+                self._progress(rid, now_s, dt_s)
+            self._audit_tick(now_s, dt_s)
+            self._accumulate_idle(now_s, dt_s)
 
-            now_s = round(now_s + self.tick_s, 6)
+            now_s = round(min(horizon, now_s + dt_s), 6)
 
         unassigned = sum(1 for r in self.requests if not r.assigned)
         completed = len(self.completed)
+        late = [
+            r
+            for r in self.completed
+            if r.completed_at_s is None or r.completed_at_s > horizon + EPS
+        ]
         failure = ""
         if unassigned:
             failure = f"{unassigned} requests were never assigned"
         elif completed != len(self.requests):
             failure = f"only {completed}/{len(self.requests)} requests completed by drain deadline"
+        elif late:
+            failure = (
+                f"{len(late)} requests completed after the drain deadline "
+                f"({horizon:.6f}s)"
+            )
 
         ttft_samples = [
             (r, (r.first_token_at_s - r.arrived_at_s) * 1000.0)

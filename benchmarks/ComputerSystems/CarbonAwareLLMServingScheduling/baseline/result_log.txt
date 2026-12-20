@@ -188,3 +188,116 @@ Historical Windows unified attempt:
 - Recorded runtime error: runtime executable not found: [WinError 2].
 - Initial candidate metrics: combined_score=-1e18, valid=0.0, runtime_s=1.3582.
 - This Windows result is not evidence of a successful secure unified run.
+
+Second review local Linux verification (WSL2)
+===============================================
+
+Result-set behavioral revision: 3841947f03be2d5e940498bf76f009d470345fd1
+UTC execution date: 2026-12-20
+Record type: local WSL2/Linux execution evidence; the behavioral code
+is preserved verbatim in the consolidated review commit.
+GitHub Actions status: COMPLETED on the CI-verified revision
+CI verified revision: 03543d9058cbb9ac92703b79d70725afb81db9f5
+CI run: https://github.com/jesagezhang-del/Frontier-Engineering/actions/runs/50649098247
+CI workflow: .github/workflows/carbon-aware-llm-serving.yml (job linux-isolation, conclusion=success)
+CI execution window: 2026-12-20T16:16:34Z..16:18:39Z
+CI artifact: carbon-aware-linux-isolation-03543d9058cbb9ac92703b79d70725afb81db9f5
+The reviewed commit preserves this behavioral code byte-for-byte (identical
+verification/, tests/ and workflow blobs), and the workflow re-runs on every
+push. The authoritative evidence for the reviewed commit is therefore the
+Actions run attached to its Checks entry, whose uploaded artifact is named
+carbon-aware-linux-isolation-<reviewed commit SHA>.
+
+Date clarification for historical records:
+- 2026-12-13: date of the review/audit that cited commit 8034a006.
+- 2026-12-16: execution date of the old Windows --unsafe-local baseline record.
+- 2026-12-19: execution date of the old WSL2/unified records, not a simulator
+  timestamp and not the review date.
+- 2026-12-20: execution date of this second-review local WSL2 result set.
+The date discrepancy therefore reflects execution versus review time; it does
+not claim that a 2026-12-19 run was available at the 2026-12-13 review.
+
+Environment (WSL2/Linux):
+- uname: Linux DESKTOP-KOT45VL 6.18.58.1-microsoft-standard-WSL2 ... x86_64 GNU/Linux
+- distribution: Ubuntu 26.04.1 LTS
+- bubblewrap: /usr/bin/bwrap, bubblewrap 0.11.1
+- direct evaluator Python: system python3 3.14.4
+- unified driver Python: repository .venvs/frontier-eval-driver (Python 3.12)
+
+Full test suite:
+Command:
+  wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/d/desktop/Research/Frontier-Engineering && python3 -m unittest discover -s benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling/tests -v'
+Result: Ran 69 tests in 21.807s; OK (skipped=1).
+The only skip was test_secure_backend_is_required_by_default, because the
+secure backend is available on this Linux host. The secure isolation probe
+test_secure_worker_blocks_protected_assets_and_escape_paths executed and passed;
+it is not a fail-closed fallback success.
+
+Provenance:
+Command:
+  wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/d/desktop/Research/Frontier-Engineering/benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling && python3 verification/validate_provenance.py'
+Result: OK: validated .../references/provenance.json
+
+Default isolated RoundRobin starter baseline:
+Command:
+  cd /mnt/d/desktop/Research/Frontier-Engineering/benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling
+  python3 verification/evaluator.py scripts/init.py
+Result: exit_code=0; combined_score=0.0; valid=1.0; scenarios_valid=20/20;
+worker_failures=0.0; worker_isolation=bubblewrap-af-unix.
+Carbon: candidate mean 311.6403604 g; RoundRobin mean 311.6403604 g.
+Runtime: runtime_s=74.93448490501032; WALL_RUNTIME_S=75.38; reference_cache_hit=0.0.
+Candidate/reference component timings were not retained for this starter run.
+
+Default isolated lowest-carbon sanity baseline:
+Command:
+  cd /mnt/d/desktop/Research/Frontier-Engineering/benchmarks/ComputerSystems/CarbonAwareLLMServingScheduling
+  python3 verification/evaluator.py baseline/lowest_carbon_region.py
+Result: exit_code=0; combined_score=26.110212335932783; valid=1.0;
+scenarios_valid=20/20; worker_failures=0.0;
+worker_isolation=bubblewrap-af-unix.
+Carbon: candidate mean 229.1408997 g; RoundRobin mean 311.6403604 g.
+Runtime: runtime_s=68.82131667999784; candidate_runtime_s=32.399988531004055;
+reference_runtime_s=32.367017747004866; WALL_RUNTIME_S=69.30;
+reference_cache_hit=0.0.
+
+The lowest-carbon baseline is non-reference and does not participate in the
+RoundRobin scoring reference. The earlier 25.63 review value predates the
+simulator fixes.
+
+Frontier-Eng unified evaluation:
+Environment setup:
+  cd /mnt/d/desktop/Research/Frontier-Engineering
+  export PYTHONNOUSERSITE=1 PYTHONUTF8=1
+Command:
+  ./.venvs/frontier-eval-driver/bin/python -m frontier_eval task=unified \
+    task.benchmark=ComputerSystems/CarbonAwareLLMServingScheduling \
+    algorithm.iterations=0
+Result: exit_code=0; benchmark_returncode=0; combined_score=0.0; valid=1.0;
+scenarios_total=20; scenarios_valid=20; worker_failures=0.0;
+worker_isolation=bubblewrap-af-unix (secure path, not --unsafe-local).
+Carbon: candidate mean 311.6403604 g; RoundRobin mean 311.6403604 g.
+Runtime: unified runtime_s=85.47822213172913; candidate_runtime_s=39.299657095063594;
+reference_runtime_s=32.6056755430036; CLI WALL_RUNTIME_S=135.39.
+
+Run directory:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261220_230721
+
+Metrics path:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261220_230721/openevolve/history/iter_000000__d40a2517-7661-45bd-9bb4-3347ceeb7cff/metrics.json
+
+Raw unified artifacts:
+runs/unified__ComputerSystems__CarbonAwareLLMServingScheduling/openevolve/gpt-4o-mini/20261220_230721/openevolve/history/iter_000000__d40a2517-7661-45bd-9bb4-3347ceeb7cff/artifacts/
+- user_artifact_worker_isolation = bubblewrap-af-unix
+- collected_artifact_metrics.json
+- benchmark_stdout_full
+- benchmark_stderr_full (empty)
+- user_artifact_scenario_scores
+- user_artifact_candidate_episodes
+
+Code/document boundary:
+- verification/ and tests/ in this consolidated commit are byte-identical to
+  the CI-verified revision, so the recorded CI evidence applies to them directly.
+- Cite the reviewed commit SHA and the Checks entry for that head; intermediate
+  revision SHAs are superseded by the consolidation.
+- The workflow asserts worker_isolation=bubblewrap-af-unix and fails when the
+  isolation probe is skipped, so a fail-closed fallback cannot pass the job.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -56,6 +57,221 @@ class SimulatorTests(unittest.TestCase):
         sim._audit_tick(now_s, sim.tick_s)
         gpu = sim.regions[region].gpus[0]
         return sorted(gpu.busy_intervals_this_tick), gpu.busy_s_this_tick
+
+
+    def test_request_ids_do_not_expose_window_or_scenario_identity(self) -> None:
+        config = synthetic_config()
+        fixture = synthetic_fixture([[0.0, 16, 4], [0.5, 32, 4]])
+        scenarios = [
+            synthetic_scenario(),
+            {
+                **synthetic_scenario(),
+                "id": "different_scenario",
+                "window_index": 1,
+                "seed": 999,
+            },
+        ]
+        fixtures = [
+            fixture,
+            {
+                **fixture,
+                "windows": [
+                    fixture["windows"][0],
+                    {
+                        "source_start_s": 0,
+                        "source_rows": 2,
+                        "requests": [[0.0, 64, 8], [0.5, 128, 16]],
+                    },
+                ],
+            },
+        ]
+        all_ids: list[str] = []
+        observations: list[dict[str, Any]] = []
+        simulators: list[LLMServingSimulator] = []
+        for scenario, episode_fixture in zip(scenarios, fixtures):
+            sim = LLMServingSimulator(config, scenario, episode_fixture)
+            simulators.append(sim)
+            observation = sim._observation(
+                0.0,
+                [request for request in sim.requests if request.arrived_at_s == 0.0],
+            )
+            observations.append(observation)
+            visible_ids = [
+                str(request["request_id"])
+                for request in observation["requests"]
+            ]
+            rendered = json.dumps(observation)
+            self.assertNotIn("window_index", rendered)
+            self.assertNotIn("scenario", rendered.lower())
+            self.assertNotIn("w00_", rendered)
+            self.assertNotIn("w01_", rendered)
+            self.assertNotIn("1001", rendered)
+            for request_id in visible_ids:
+                self.assertRegex(request_id, r"^req_[0-9a-f]{16}$")
+                self.assertNotIn("w", request_id)
+            all_ids.extend(str(request.request_id) for request in sim.requests)
+
+        first_ids = {request.request_id for request in simulators[0].requests}
+        second_ids = {request.request_id for request in simulators[1].requests}
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        self.assertTrue(first_ids.isdisjoint(second_ids))
+
+        # Two independent episodes of the same scenario must also produce
+        # different ids, so candidates cannot precompute a scenario->id map
+        # from the public scenario configuration.
+        same_run_a = LLMServingSimulator(config, scenarios[0], fixtures[0])
+        same_run_b = LLMServingSimulator(config, scenarios[0], fixtures[0])
+        same_a = {request.request_id for request in same_run_a.requests}
+        same_b = {request.request_id for request in same_run_b.requests}
+        self.assertEqual(len(same_a), len(same_run_a.requests))
+        self.assertEqual(len(same_b), len(same_run_b.requests))
+        self.assertTrue(same_a.isdisjoint(same_b))
+        for observation in observations:
+            rendered = json.dumps(observation)
+            self.assertNotIn("window_index", rendered)
+            self.assertNotIn("scenario_id", rendered)
+            self.assertNotIn("seed", rendered)
+
+    def test_request_ids_are_opaque_to_region_selection(self) -> None:
+        class IdPrefixPolicy:
+            def decide_actions(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
+                region = str(observation["regions"][0]["region_id"])
+                for request in observation["requests"]:
+                    prefix = str(request["request_id"])[:3]
+                    if prefix == "w01":
+                        region = str(observation["regions"][1]["region_id"])
+                return [
+                    {
+                        "request_id": str(request["request_id"]),
+                        "region": region,
+                        "release_at_s": float(request["arrived_at_s"]),
+                    }
+                    for request in observation["requests"]
+                ]
+
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        scenario = synthetic_scenario()
+        fixture = synthetic_fixture([[0.0, 16, 4]])
+        first = run_episode(IdPrefixPolicy(), scenario, config=config, fixture=fixture)
+        second = run_episode(IdPrefixPolicy(), scenario, config=config, fixture=fixture)
+        self.assertTrue(first.valid, first.failure_reason)
+        self.assertTrue(second.valid, second.failure_reason)
+        self.assertEqual(first.operational_carbon_g, second.operational_carbon_g)
+
+    def test_late_completion_is_invalid_at_exact_deadline(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.01
+        config["episode"]["decision_interval_s"] = 0.01
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 2.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 2]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 100.0
+        sim._tpot_ms = lambda batch, total_kv: 2150.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertFalse(result.valid)
+        self.assertIn("drain deadline", result.failure_reason)
+        self.assertEqual(result.requests_completed, 0)
+        self.assertLessEqual(max((r.completed_at_s or 0.0) for r in sim.requests), 2.0 + 1e-9)
+
+    def test_deadline_exact_completion_is_valid(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.01
+        config["episode"]["decision_interval_s"] = 0.01
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 2.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 2]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 0.0
+        # First token at RTT=2 ms; one decode step of 1998 ms completes
+        # exactly at the inclusive 2.0 s drain deadline.
+        sim._tpot_ms = lambda batch, total_kv: 1998.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertTrue(result.valid, result.failure_reason)
+        self.assertEqual(result.requests_completed, 1)
+        self.assertAlmostEqual(sim.requests[0].completed_at_s or 0.0, 2.0, places=9)
+
+    def test_completion_slightly_before_deadline_is_valid(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.01
+        config["episode"]["decision_interval_s"] = 0.01
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 2.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 2]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 0.0
+        # First token at RTT=2 ms; one 1997 ms decode step completes 1 ms
+        # before the 2.0 s drain deadline.
+        sim._tpot_ms = lambda batch, total_kv: 1997.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertTrue(result.valid, result.failure_reason)
+        self.assertEqual(result.requests_completed, 1)
+        self.assertAlmostEqual(sim.requests[0].completed_at_s or 0.0, 1.999, places=9)
+
+    def test_completion_slightly_after_deadline_is_invalid(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.01
+        config["episode"]["decision_interval_s"] = 0.01
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 2.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 2]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 0.0
+        # First token at RTT=2 ms; one 1999 ms decode step would complete at
+        # 2.001 s. The final tick is clipped at 2.0 s, so it must remain
+        # incomplete and the request must never be recorded after the deadline.
+        sim._tpot_ms = lambda batch, total_kv: 1999.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertFalse(result.valid)
+        self.assertIn("drain deadline", result.failure_reason)
+        self.assertEqual(result.requests_completed, 0)
+        self.assertIsNone(sim.requests[0].completed_at_s)
+        self.assertEqual(sim.requests[0].generated_tokens, 1)
+
+    def test_final_tick_is_truncated_at_deadline(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 2.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.5
+        config["episode"]["decision_interval_s"] = 0.5
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 1.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 4]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 0.0
+        sim._tpot_ms = lambda batch, total_kv: 400.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertFalse(result.valid)
+        self.assertGreater(result.grid_energy_kwh, 0.0)
+        self.assertLessEqual(result.idle_energy_kwh, 1e-4)
+        self.assertLessEqual(sim.requests[0].completed_at_s or 0.0, 1.0 + 1e-9)
 
     def test_prefill_and_decode_intervals_do_not_overlap_in_a_tick(self) -> None:
         config = synthetic_config()
@@ -233,6 +449,21 @@ class SimulatorTests(unittest.TestCase):
         second = run_episode(FirstRegionPolicy(), scenario, config=config, fixture=fixture)
         self.assertEqual(first.as_dict(), second.as_dict())
 
+    def test_randomized_request_ids_do_not_change_the_score(self) -> None:
+        config = synthetic_config()
+        scenario = synthetic_scenario()
+        fixture = synthetic_fixture()
+        first_sim = LLMServingSimulator(config, scenario, fixture)
+        second_sim = LLMServingSimulator(config, scenario, fixture)
+        first_ids = [request.request_id for request in first_sim.requests]
+        second_ids = [request.request_id for request in second_sim.requests]
+        self.assertTrue(first_ids)
+        self.assertNotEqual(first_ids, second_ids)
+        self.assertEqual(
+            first_sim.run(FirstRegionPolicy()).as_dict(),
+            second_sim.run(FirstRegionPolicy()).as_dict(),
+        )
+
     def test_prefill_spanning_ticks_records_each_busy_interval(self) -> None:
         config = synthetic_config()
         config["rtt_ms"] = {
@@ -355,7 +586,6 @@ class SimulatorTests(unittest.TestCase):
         scenario = synthetic_scenario()
         fixture = synthetic_fixture([[0.0, 16, 99], [2.0, 32, 88]])
         sim = LLMServingSimulator(config, scenario, fixture)
-        sim._build_requests(fixture)
         pending = [req for req in sim.requests if req.arrived_at_s == 0.0]
         observation = sim._observation(0.0, pending)
         serialized = str(observation)
