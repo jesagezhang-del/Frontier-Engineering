@@ -101,11 +101,11 @@ class SimulatorTests(unittest.TestCase):
                 for request in observation["requests"]
             ]
             rendered = json.dumps(observation)
-            self.assertNotIn("window_index", rendered)
-            self.assertNotIn("scenario", rendered.lower())
+            self.assertNotIn('"window_index"', rendered)
+            self.assertNotIn('"scenario_id"', rendered)
+            self.assertNotIn('"seed"', rendered)
             self.assertNotIn("w00_", rendered)
             self.assertNotIn("w01_", rendered)
-            self.assertNotIn("1001", rendered)
             for request_id in visible_ids:
                 self.assertRegex(request_id, r"^req_[0-9a-f]{16}$")
                 self.assertNotIn("w", request_id)
@@ -131,6 +131,24 @@ class SimulatorTests(unittest.TestCase):
             self.assertNotIn("window_index", rendered)
             self.assertNotIn("scenario_id", rendered)
             self.assertNotIn("seed", rendered)
+
+    def test_valid_request_id_containing_seed_like_digits_is_allowed(self) -> None:
+        config = synthetic_config()
+        scenario = synthetic_scenario()
+        fixture = synthetic_fixture([[0.0, 16, 4]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        request = sim.requests[0]
+        request.request_id = "req_1001000000000000"
+        observation = sim._observation(0.0, [request])
+        rendered = json.dumps(observation)
+        self.assertIn("req_1001000000000000", rendered)
+        self.assertRegex(
+            str(observation["requests"][0]["request_id"]),
+            r"^req_[0-9a-f]{16}$",
+        )
+        self.assertNotIn('"window_index"', rendered)
+        self.assertNotIn('"scenario_id"', rendered)
+        self.assertNotIn('"seed"', rendered)
 
     def test_request_ids_are_opaque_to_region_selection(self) -> None:
         class IdPrefixPolicy:
@@ -203,6 +221,27 @@ class SimulatorTests(unittest.TestCase):
         result = sim.run(FirstRegionPolicy())
         self.assertTrue(result.valid, result.failure_reason)
         self.assertEqual(result.requests_completed, 1)
+        self.assertAlmostEqual(sim.requests[0].completed_at_s or 0.0, 2.0, places=9)
+
+    def test_prefill_completion_exactly_at_deadline_is_valid(self) -> None:
+        config = synthetic_config()
+        config["rtt_ms"] = {
+            src: {dst: 0.0 for dst in config["region_order"]}
+            for src in config["region_order"]
+        }
+        config["episode"]["decision_tick_s"] = 0.01
+        config["episode"]["decision_interval_s"] = 0.01
+        scenario = synthetic_scenario(gpus=1, batch_limit=1, kv_tokens_per_gpu=32768)
+        scenario["arrival_window_s"] = 2.0
+        scenario["drain_s"] = 0.0
+        fixture = synthetic_fixture([[0.0, 1, 1]])
+        sim = LLMServingSimulator(config, scenario, fixture)
+        sim._ttft_ms = lambda total, batch, sum_sq: 2000.0
+        result = sim.run(FirstRegionPolicy())
+        self.assertTrue(result.valid, result.failure_reason)
+        self.assertEqual(result.requests_completed, 1)
+        self.assertEqual(sim.requests[0].phase, "done")
+        self.assertAlmostEqual(sim.requests[0].first_token_at_s or 0.0, 2.0, places=9)
         self.assertAlmostEqual(sim.requests[0].completed_at_s or 0.0, 2.0, places=9)
 
     def test_completion_slightly_before_deadline_is_valid(self) -> None:

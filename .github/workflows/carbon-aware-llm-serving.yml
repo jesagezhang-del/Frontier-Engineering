@@ -71,7 +71,7 @@ jobs:
           test -s "${EVIDENCE_DIR}/unittest.log"
           ! grep -q 'test_secure_worker_blocks_protected_assets_and_escape_paths .* skipped' "${EVIDENCE_DIR}/unittest.log"
           grep -q 'test_secure_worker_blocks_protected_assets_and_escape_paths .* ok' "${EVIDENCE_DIR}/unittest.log"
-          grep -q 'Ran 69 tests' "${EVIDENCE_DIR}/unittest.log"
+          grep -q 'Ran 71 tests' "${EVIDENCE_DIR}/unittest.log"
           grep -q 'test_secure_backend_is_required_by_default.*skipped' "${EVIDENCE_DIR}/unittest.log"
 
       - name: Validate provenance

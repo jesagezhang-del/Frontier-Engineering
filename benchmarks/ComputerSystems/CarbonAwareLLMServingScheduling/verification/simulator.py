@@ -866,6 +866,9 @@ class LLMServingSimulator:
                 # prefill batches are admitted at the next scheduling boundary.
                 cursor = tick_end
 
+            # Completion events exactly at the interval boundary are inclusive.
+            # Settle those events without starting any new work beyond tick_end.
+            self._settle_prefills(gpu, tick_end)
             self._remove_done(gpu)
 
     @staticmethod
